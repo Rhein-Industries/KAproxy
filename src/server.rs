@@ -1,0 +1,882 @@
+//! HTTP front end and the request pipeline:
+//! authenticate -> authorize -> estimate -> admit -> schedule (QoS) -> route -> translate
+//! -> upstream with failover -> stream back -> settle.
+
+use std::convert::Infallible;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::StreamExt;
+use metrics::{counter, histogram};
+use metrics_exporter_prometheus::PrometheusHandle;
+use serde_json::{Value, json};
+
+use crate::adapters::{self, StreamDecoder, StreamEncoder};
+use crate::auth::Principal;
+use crate::config::{Class, Strategy};
+use crate::ir::{Family, Request, StreamEvent, Usage};
+use crate::lb::{self, InflightGuard, Target};
+use crate::qos::Permit;
+use crate::ratelimit::{self, Admission, Rejection};
+use crate::runtime::Runtime;
+use crate::sse::{SseEvent, SseParser, frame};
+
+pub struct AppState {
+    pub runtime: ArcSwap<Runtime>,
+    pub metrics: Option<PrometheusHandle>,
+}
+
+impl AppState {
+    pub fn new(rt: Runtime) -> Arc<Self> {
+        Arc::new(Self {
+            runtime: ArcSwap::from_pointee(rt),
+            metrics: crate::metrics::install(),
+        })
+    }
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let limit = state.runtime.load().defaults.max_body_bytes;
+    Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages))
+        .route("/v1/models", get(models))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/metrics", get(metrics_handler))
+        .layer(DefaultBodyLimit::max(limit))
+        .with_state(state)
+}
+
+async fn chat_completions(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(s, Family::Openai, headers, body).await
+}
+
+async fn messages(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle(s, Family::Anthropic, headers, body).await
+}
+
+async fn metrics_handler(State(s): State<Arc<AppState>>) -> Response {
+    match &s.metrics {
+        Some(h) => h.render().into_response(),
+        None => (StatusCode::NOT_FOUND, "metrics recorder not installed").into_response(),
+    }
+}
+
+/// Model catalog filtered by the caller's permissions. Anthropic-shaped when the
+/// client sends `anthropic-version`, OpenAI-shaped otherwise.
+async fn models(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let rt = s.runtime.load_full();
+    let anthropic = headers.contains_key("anthropic-version");
+    let family = if anthropic {
+        Family::Anthropic
+    } else {
+        Family::Openai
+    };
+    let Some(p) = rt.auth.authenticate(&headers) else {
+        return GwError::new(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid or missing API key",
+        )
+        .into_response(family);
+    };
+    let ids: Vec<&String> = rt.pools.keys().filter(|m| p.allows(m)).collect();
+    if anthropic {
+        Json(json!({
+            "data": ids.iter().map(|id| json!({"type": "model", "id": id, "display_name": id, "created_at": "1970-01-01T00:00:00Z"})).collect::<Vec<_>>(),
+            "has_more": false,
+            "first_id": ids.first(),
+            "last_id": ids.last(),
+        }))
+        .into_response()
+    } else {
+        Json(json!({
+            "object": "list",
+            "data": ids.iter().map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "kaproxy"})).collect::<Vec<_>>(),
+        }))
+        .into_response()
+    }
+}
+
+#[derive(Debug)]
+pub struct GwError {
+    status: StatusCode,
+    kind: String,
+    message: String,
+    retry_after: Option<Duration>,
+    /// Raw upstream body to pass through unchanged (same family only).
+    raw: Option<Bytes>,
+}
+
+impl GwError {
+    fn new(status: StatusCode, kind: &str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            kind: kind.to_string(),
+            message: message.into(),
+            retry_after: None,
+            raw: None,
+        }
+    }
+
+    fn retry_after(mut self, d: Option<Duration>) -> Self {
+        self.retry_after = d;
+        self
+    }
+
+    fn into_response(self, family: Family) -> Response {
+        let body = match self.raw {
+            Some(b) => b,
+            None => {
+                Bytes::from(adapters::error_body(family, &self.kind, &self.message).to_string())
+            }
+        };
+        let mut r = Response::builder()
+            .status(self.status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        if let Some(d) = self.retry_after {
+            let secs = d.as_secs_f64().ceil().max(1.0) as u64;
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        r
+    }
+}
+
+fn kind_for_status(s: StatusCode) -> &'static str {
+    match s.as_u16() {
+        400 | 413 | 422 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        503 | 529 => "overloaded_error",
+        _ => "api_error",
+    }
+}
+
+async fn handle(s: Arc<AppState>, family: Family, headers: HeaderMap, body: Bytes) -> Response {
+    match pipeline(s, family, headers, body).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(family),
+    }
+}
+
+/// Everything recorded once a request finishes, on success, error or client disconnect.
+struct Settle {
+    admission: Admission,
+    usage: Usage,
+    estimate: u64,
+    principal: Arc<Principal>,
+    alias: String,
+    class: Class,
+    target: String,
+    outcome: &'static str,
+    start: Instant,
+    _permit: Option<Permit>,
+    _inflight: Option<InflightGuard>,
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        let actual = if self.usage.total() > 0 {
+            self.usage.total()
+        } else {
+            self.estimate
+        };
+        self.admission.settle(actual);
+        let p = &self.principal;
+        let labels = [
+            ("tenant", p.tenant.clone()),
+            ("app", p.app.clone()),
+            ("model", self.alias.clone()),
+            ("class", self.class.as_str().to_string()),
+        ];
+        counter!(
+            "kaproxy_requests_total",
+            &[&labels[..], &[("outcome", self.outcome.to_string())]].concat()
+        )
+        .increment(1);
+        counter!(
+            "kaproxy_tokens_total",
+            &[&labels[..], &[("kind", "input".to_string())]].concat()
+        )
+        .increment(self.usage.input_tokens);
+        counter!(
+            "kaproxy_tokens_total",
+            &[&labels[..], &[("kind", "output".to_string())]].concat()
+        )
+        .increment(self.usage.output_tokens);
+        counter!(
+            "kaproxy_tokens_total",
+            &[&labels[..], &[("kind", "cached_input".to_string())]].concat()
+        )
+        .increment(self.usage.cached_input_tokens);
+        let dur = self.start.elapsed();
+        histogram!("kaproxy_request_duration_seconds", &labels[..]).record(dur.as_secs_f64());
+        tracing::info!(
+            tenant = %p.tenant, app = %p.app, key = %p.key_id, model = %self.alias, target = %self.target,
+            class = self.class.as_str(), outcome = self.outcome,
+            input_tokens = self.usage.input_tokens, output_tokens = self.usage.output_tokens,
+            estimated_tokens = self.estimate, duration_ms = dur.as_millis() as u64,
+            "request settled"
+        );
+    }
+}
+
+fn header_str<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
+    h.get(k).and_then(|v| v.to_str().ok())
+}
+
+fn affinity_key(h: &HeaderMap, p: &Principal, body: &Value) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(k) = header_str(h, "x-kaproxy-affinity") {
+        k.hash(&mut hasher);
+    } else {
+        // Same app + same prompt prefix -> same upstream, so provider prompt caches stay warm.
+        p.app_key.hash(&mut hasher);
+        body.get("system").map(|v| v.to_string()).hash(&mut hasher);
+        body.get("messages")
+            .and_then(|m| m.get(0))
+            .map(|v| v.to_string())
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+enum AttemptError {
+    /// Try the next target.
+    Retryable(GwError),
+    /// Return to the client now.
+    Fatal(GwError),
+}
+
+async fn pipeline(
+    s: Arc<AppState>,
+    family: Family,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, GwError> {
+    let start = Instant::now();
+    let rt = s.runtime.load_full();
+
+    // 1. Authenticate.
+    let principal = rt.auth.authenticate(&headers).ok_or_else(|| {
+        GwError::new(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid or missing API key",
+        )
+    })?;
+
+    // 2. Parse what routing needs; keep the full value for passthrough.
+    let body_v: Value = serde_json::from_slice(&body).map_err(|e| {
+        GwError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("invalid JSON: {e}"),
+        )
+    })?;
+    let alias = body_v
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            GwError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "missing field `model`",
+            )
+        })?
+        .to_string();
+    let stream = body_v
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // 3. Authorize.
+    if !principal.allows(&alias) {
+        return Err(GwError::new(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            format!(
+                "app `{}` is not allowed to use model `{alias}`",
+                principal.app_key
+            ),
+        ));
+    }
+    let pool = rt.pools.get(&alias).ok_or_else(|| {
+        GwError::new(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            format!("model `{alias}` not found"),
+        )
+    })?;
+
+    // 4. QoS class and deadline. A request may lower its class, never raise it.
+    let class = principal
+        .class
+        .lower_to(header_str(&headers, "x-kaproxy-class").and_then(Class::parse));
+    let class_cfg = rt.qos.class(class);
+    let max_wait = header_str(&headers, "x-kaproxy-deadline-ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(class_cfg.max_queue_ms, |d| d.min(class_cfg.max_queue_ms));
+    let deadline = start + Duration::from_millis(max_wait);
+
+    // 5. Estimate cost: ~4 bytes per input token plus the output budget.
+    let max_out = body_v
+        .get("max_tokens")
+        .or_else(|| body_v.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(rt.defaults.estimate_max_tokens);
+    let estimate = body.len() as u64 / 4 + max_out;
+
+    // 6. Admission: tenant and app buckets + concurrency. Waits for refill if the deadline allows.
+    let limiters = rt.limiters_for(&principal);
+    let admission = ratelimit::admit(&limiters, estimate, deadline).await.map_err(|r| {
+        counter!("kaproxy_admission_rejected_total", "reason" => match r { Rejection::Rate(_) => "rate", Rejection::Concurrency => "concurrency" }).increment(1);
+        match r {
+            Rejection::Rate(w) => GwError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                format!("token or request budget for `{}` exhausted", principal.app_key),
+            )
+            .retry_after(Some(w)),
+            Rejection::Concurrency => GwError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                format!("too many concurrent requests for `{}`", principal.app_key),
+            )
+            .retry_after(Some(Duration::from_secs(1))),
+        }
+    })?;
+
+    // 7. Scheduling: wait for a pool slot in this class's queue.
+    let queue_start = Instant::now();
+    let permit = match &pool.scheduler {
+        Some(sched) => Some(
+            sched
+                .acquire(class, &principal.app_key, estimate, deadline)
+                .await
+                .map_err(|_| {
+                    counter!("kaproxy_queue_timeouts_total", "class" => class.as_str())
+                        .increment(1);
+                    GwError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "overloaded_error",
+                        format!(
+                            "model `{alias}` is saturated and the {} queue deadline passed",
+                            class.as_str()
+                        ),
+                    )
+                    .retry_after(Some(Duration::from_secs(1)))
+                })?,
+        ),
+        None => None,
+    };
+    let queue_wait = queue_start.elapsed();
+    histogram!("kaproxy_queue_wait_seconds", "class" => class.as_str())
+        .record(queue_wait.as_secs_f64());
+
+    let mut settle = Settle {
+        admission,
+        usage: Usage::default(),
+        estimate,
+        principal: principal.clone(),
+        alias: alias.clone(),
+        class,
+        target: String::new(),
+        outcome: "error",
+        start,
+        _permit: permit,
+        _inflight: None,
+    };
+
+    let affinity =
+        (pool.strategy == Strategy::Affinity).then(|| affinity_key(&headers, &principal, &body_v));
+    let client_include_usage = body_v
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut ir: Option<Request> = None;
+    let mut tried = Vec::new();
+    let mut last_err = None;
+    let attempts = pool.max_attempts as usize;
+
+    // 8. Route with failover. Retries happen only before the first byte reaches the client.
+    while tried.len() < attempts {
+        let Some(idx) = pool.pick(&tried, affinity) else {
+            break;
+        };
+        tried.push(idx);
+        let target = pool.targets[idx].clone();
+        let same = target.provider.family == family;
+
+        let up_body = if same {
+            let mut b = body_v.clone();
+            b["model"] = json!(target.model);
+            if stream && family == Family::Openai && !client_include_usage {
+                // Ask for usage so admission can reconcile; the usage chunk is stripped on the way back.
+                b["stream_options"] = json!({"include_usage": true});
+            }
+            b
+        } else {
+            if ir.is_none() {
+                let decoded = adapters::decode_request(family, &body_v).map_err(|e| {
+                    GwError::new(StatusCode::BAD_REQUEST, "invalid_request_error", e)
+                })?;
+                if !decoded.dropped.is_empty() {
+                    tracing::debug!(dropped = ?decoded.dropped, "fields dropped in translation");
+                }
+                ir = Some(decoded);
+            }
+            adapters::encode_request(
+                target.provider.family,
+                ir.as_ref().unwrap(),
+                &target.model,
+                rt.defaults.anthropic_max_tokens,
+            )
+        };
+
+        match attempt(&target, &headers, up_body, same, stream, family).await {
+            Ok(ok) => {
+                counter!("kaproxy_upstream_attempts_total", "target" => target.id.clone(), "result" => "ok").increment(1);
+                settle.target = target.id.clone();
+                settle._inflight = Some(ok.inflight);
+                let mut resp = match ok.kind {
+                    OkKind::Full { body, usage } => {
+                        settle.usage = usage;
+                        settle.outcome = "ok";
+                        drop(settle);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap()
+                    }
+                    OkKind::Stream { first, rest, ttft } => {
+                        histogram!("kaproxy_ttft_seconds", "target" => target.id.clone())
+                            .record(ttft.as_secs_f64());
+                        let st = StreamState::new(
+                            family,
+                            target.provider.family,
+                            same,
+                            &alias,
+                            client_include_usage,
+                        );
+                        let idle = Duration::from_millis(target.provider.timeouts.idle_ms);
+                        let body = stream_body(st, settle, first, rest, idle);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .header(header::CACHE_CONTROL, "no-cache")
+                            .body(body)
+                            .unwrap()
+                    }
+                };
+                let h = resp.headers_mut();
+                h.insert(
+                    "x-kaproxy-target",
+                    HeaderValue::from_str(&target.id).unwrap_or(HeaderValue::from_static("?")),
+                );
+                h.insert("x-kaproxy-attempts", HeaderValue::from(tried.len()));
+                h.insert("x-kaproxy-class", HeaderValue::from_static(class.as_str()));
+                h.insert(
+                    "x-kaproxy-queue-ms",
+                    HeaderValue::from(queue_wait.as_millis() as u64),
+                );
+                return Ok(resp);
+            }
+            Err(AttemptError::Retryable(e)) => {
+                counter!("kaproxy_upstream_attempts_total", "target" => target.id.clone(), "result" => "retry").increment(1);
+                tracing::warn!(target = %target.id, status = %e.status, error = %e.message, "upstream attempt failed");
+                last_err = Some(e);
+            }
+            Err(AttemptError::Fatal(e)) => {
+                counter!("kaproxy_upstream_attempts_total", "target" => target.id.clone(), "result" => "client_error").increment(1);
+                settle.target = target.id.clone();
+                settle.outcome = "upstream_client_error";
+                return Err(e);
+            }
+        }
+    }
+
+    settle.outcome = "upstream_failed";
+    Err(match last_err {
+        Some(mut e) => {
+            if e.status.is_server_error() || e.status == StatusCode::REQUEST_TIMEOUT {
+                e.message = format!(
+                    "all upstream attempts for `{alias}` failed; last error: {}",
+                    e.message
+                );
+                e.status = StatusCode::BAD_GATEWAY;
+                e.kind = "api_error".into();
+                e.raw = None;
+            }
+            e
+        }
+        None => GwError::new(
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            format!("no upstream available for `{alias}`"),
+        ),
+    })
+}
+
+enum OkKind {
+    Full {
+        body: Bytes,
+        usage: Usage,
+    },
+    Stream {
+        first: Bytes,
+        rest: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
+        ttft: Duration,
+    },
+}
+
+struct AttemptOk {
+    kind: OkKind,
+    inflight: InflightGuard,
+}
+
+fn upstream_error(
+    target_family: Family,
+    client_family: Family,
+    status: StatusCode,
+    body: &[u8],
+) -> GwError {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let msg = adapters::error_message(&v)
+        .unwrap_or_else(|| String::from_utf8_lossy(body).chars().take(500).collect());
+    let mut e = GwError::new(status, kind_for_status(status), format!("upstream: {msg}"));
+    if target_family == client_family && v.is_object() {
+        e.raw = Some(Bytes::copy_from_slice(body));
+    }
+    e
+}
+
+async fn attempt(
+    target: &Arc<Target>,
+    client_headers: &HeaderMap,
+    up_body: Value,
+    same: bool,
+    stream: bool,
+    client_family: Family,
+) -> Result<AttemptOk, AttemptError> {
+    let p = &target.provider;
+    let tm = &p.timeouts;
+    let inflight = InflightGuard::new(target.clone(), 0);
+    let mut rb = p
+        .client
+        .post(p.endpoint())
+        .header(header::CONTENT_TYPE, "application/json");
+    match p.family {
+        Family::Openai => {
+            if let Some(k) = &p.api_key {
+                rb = rb.bearer_auth(k);
+            }
+        }
+        Family::Anthropic => {
+            if let Some(k) = &p.api_key {
+                rb = rb.header("x-api-key", k);
+            }
+            let version = same
+                .then(|| header_str(client_headers, "anthropic-version"))
+                .flatten()
+                .unwrap_or("2023-06-01");
+            rb = rb.header("anthropic-version", version);
+            if same && let Some(b) = header_str(client_headers, "anthropic-beta") {
+                rb = rb.header("anthropic-beta", b);
+            }
+        }
+    }
+    for (k, v) in &p.headers {
+        rb = rb.header(k, v);
+    }
+    let rb = rb.body(serde_json::to_vec(&up_body).unwrap());
+
+    let started = Instant::now();
+    let first_deadline =
+        started + Duration::from_millis(if stream { tm.ttft_ms } else { tm.request_ms });
+    let retry = |e: GwError| AttemptError::Retryable(e);
+
+    let resp = match tokio::time::timeout_at(first_deadline.into(), rb.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            target.record_failure(None);
+            return Err(retry(GwError::new(
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+                format!("connect to {}: {e}", target.id),
+            )));
+        }
+        Err(_) => {
+            target.record_failure(None);
+            return Err(retry(GwError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "api_error",
+                format!("{} timed out", target.id),
+            )));
+        }
+    };
+    target.record_quota(resp.headers());
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+
+    if !status.is_success() {
+        let ra = lb::retry_after(resp.headers());
+        let body = tokio::time::timeout(Duration::from_secs(10), resp.bytes())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let e = upstream_error(p.family, client_family, status, &body).retry_after(ra);
+        // Failover on overload, server errors and target misconfiguration; return client errors as-is.
+        let failover = matches!(status.as_u16(), 401 | 403 | 404 | 408 | 409 | 429)
+            || status.is_server_error();
+        if failover {
+            target.record_failure(ra);
+            return Err(retry(e));
+        }
+        return Err(AttemptError::Fatal(e));
+    }
+
+    if !stream {
+        let bytes = match tokio::time::timeout_at(first_deadline.into(), resp.bytes()).await {
+            Ok(Ok(b)) => b,
+            _ => {
+                target.record_failure(None);
+                return Err(retry(GwError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    format!("{} body read failed", target.id),
+                )));
+            }
+        };
+        let v: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                target.record_failure(None);
+                return Err(retry(GwError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    format!("{} returned invalid JSON", target.id),
+                )));
+            }
+        };
+        target.record_success(started.elapsed());
+        let usage = adapters::usage_from_response(p.family, &v);
+        let body = if same {
+            bytes
+        } else {
+            let r = adapters::decode_response(p.family, &v)
+                .map_err(|e| retry(GwError::new(StatusCode::BAD_GATEWAY, "api_error", e)))?;
+            Bytes::from(adapters::encode_response(client_family, &r, &target.model).to_string())
+        };
+        return Ok(AttemptOk {
+            kind: OkKind::Full { body, usage },
+            inflight,
+        });
+    }
+
+    // Streaming: wait for the first body chunk before committing to this target.
+    let mut rest = resp.bytes_stream().boxed();
+    let first = match tokio::time::timeout_at(first_deadline.into(), rest.next()).await {
+        Ok(Some(Ok(b))) => b,
+        Ok(_) => {
+            target.record_failure(None);
+            return Err(retry(GwError::new(
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+                format!("{} closed the stream early", target.id),
+            )));
+        }
+        Err(_) => {
+            target.record_failure(None);
+            return Err(retry(GwError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "api_error",
+                format!("{} time-to-first-token timeout", target.id),
+            )));
+        }
+    };
+    let ttft = started.elapsed();
+    target.record_success(ttft);
+    Ok(AttemptOk {
+        kind: OkKind::Stream { first, rest, ttft },
+        inflight,
+    })
+}
+
+/// Per-stream translation / tap state.
+struct StreamState {
+    client: Family,
+    passthrough: bool,
+    strip_usage_chunk: bool,
+    parser: SseParser,
+    decoder: StreamDecoder,
+    encoder: Option<StreamEncoder>,
+    usage: Usage,
+    saw_done: bool,
+    saw_error: bool,
+}
+
+impl StreamState {
+    fn new(
+        client: Family,
+        upstream: Family,
+        passthrough: bool,
+        model: &str,
+        include_usage: bool,
+    ) -> Self {
+        Self {
+            client,
+            passthrough,
+            strip_usage_chunk: passthrough && client == Family::Openai && !include_usage,
+            parser: SseParser::new(),
+            decoder: StreamDecoder::new(upstream),
+            encoder: (!passthrough).then(|| StreamEncoder::new(client, model, include_usage)),
+            usage: Usage::default(),
+            saw_done: false,
+            saw_error: false,
+        }
+    }
+
+    fn on_event(&mut self, ev: SseEvent, out: &mut Vec<Bytes>) {
+        let events = self.decoder.feed(&ev);
+        for e in &events {
+            match e {
+                StreamEvent::Usage(u) => self.usage.merge(u),
+                StreamEvent::Done => self.saw_done = true,
+                StreamEvent::Error { .. } => self.saw_error = true,
+                _ => {}
+            }
+        }
+        if self.passthrough {
+            if self.strip_usage_chunk && is_usage_only_chunk(&ev.data) {
+                return;
+            }
+            out.push(frame(ev.event.as_deref(), &ev.data));
+        } else if let Some(enc) = self.encoder.as_mut() {
+            for e in events {
+                out.extend(enc.encode(e));
+            }
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        for ev in self.parser.feed(chunk) {
+            self.on_event(ev, &mut out);
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        for ev in self.parser.finish() {
+            self.on_event(ev, &mut out);
+        }
+        if !self.saw_done
+            && !self.saw_error
+            && let Some(enc) = self.encoder.as_mut()
+        {
+            out.extend(enc.encode(StreamEvent::Done));
+        }
+        out
+    }
+
+    fn error(&mut self, kind: &str, message: &str) -> Vec<Bytes> {
+        self.saw_error = true;
+        match self.encoder.as_mut() {
+            Some(enc) => enc.encode(StreamEvent::Error {
+                kind: kind.into(),
+                message: message.into(),
+            }),
+            None => {
+                let body = adapters::error_body(self.client, kind, message).to_string();
+                match self.client {
+                    Family::Openai => vec![frame(None, &body)],
+                    Family::Anthropic => vec![frame(Some("error"), &body)],
+                }
+            }
+        }
+    }
+}
+
+fn is_usage_only_chunk(data: &str) -> bool {
+    if !data.contains("\"usage\"") {
+        return false;
+    }
+    serde_json::from_str::<Value>(data).is_ok_and(|v| {
+        v.get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|c| c.is_empty())
+            && v.get("usage").is_some_and(|u| !u.is_null())
+    })
+}
+
+fn stream_body(
+    mut st: StreamState,
+    mut settle: Settle,
+    first: Bytes,
+    mut rest: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
+    idle: Duration,
+) -> Body {
+    // If the client goes away, the stream is dropped and this outcome is recorded.
+    settle.outcome = "client_disconnected";
+    let s = async_stream::stream! {
+        for b in st.feed(&first) {
+            yield Ok::<Bytes, Infallible>(b);
+        }
+        let mut failed = false;
+        loop {
+            match tokio::time::timeout(idle, rest.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    for b in st.feed(&chunk) {
+                        yield Ok(b);
+                    }
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    // After the first byte, failover is unsafe: end with a clean error event.
+                    for b in st.error("api_error", &format!("upstream stream broke: {e}")) {
+                        yield Ok(b);
+                    }
+                    failed = true;
+                    break;
+                }
+                Err(_) => {
+                    for b in st.error("api_error", "upstream stream idle timeout") {
+                        yield Ok(b);
+                    }
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if !failed {
+            for b in st.finish() {
+                yield Ok(b);
+            }
+        }
+        settle.usage = st.usage;
+        settle.outcome = if failed || st.saw_error { "stream_error" } else { "ok" };
+        drop(settle);
+    };
+    Body::from_stream(s)
+}

@@ -1,0 +1,48 @@
+//! Overhead benchmark (ignored by default):
+//!   cargo test --release --test overhead -- --ignored --nocapture
+//! Measures added latency of the passthrough path against an in-process mock upstream.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+use serde_json::json;
+
+fn pct(v: &mut [Duration], p: f64) -> Duration {
+    v.sort();
+    v[((v.len() as f64 - 1.0) * p) as usize]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn passthrough_overhead() {
+    let up = mock(false, Behavior::Ok).await;
+    let yaml = format!(
+        "providers: {{ p: {{ kind: openai, base_url: \"{}\" }} }}\nmodels: {{ chat: {{ targets: [{{ provider: p, model: m }}] }} }}\ntenants: [{{ id: t, apps: [{{ id: a, limits: {{ tokens_per_min: 1000000000 }}, keys: [{{ id: k, key: bench }}] }}] }}]\n",
+        up.url
+    );
+    let gw = gateway(&yaml).await;
+    let body = json!({"model": "chat", "messages": [{"role": "user", "content": "hi"}]});
+    let direct_body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    let http = reqwest::Client::new();
+    let n = 3000;
+    for _ in 0..200 {
+        gw.post("/v1/chat/completions", "bench", body.clone()).send().await.unwrap().bytes().await.unwrap();
+        http.post(format!("{}/v1/chat/completions", up.url)).json(&direct_body).send().await.unwrap().bytes().await.unwrap();
+    }
+    let (mut direct, mut via) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for _ in 0..n {
+        let t = Instant::now();
+        http.post(format!("{}/v1/chat/completions", up.url)).json(&direct_body).send().await.unwrap().bytes().await.unwrap();
+        direct.push(t.elapsed());
+        let t = Instant::now();
+        gw.post("/v1/chat/completions", "bench", body.clone()).send().await.unwrap().bytes().await.unwrap();
+        via.push(t.elapsed());
+    }
+    let (d50, d99) = (pct(&mut direct, 0.5), pct(&mut direct, 0.99));
+    let (v50, v99) = (pct(&mut via, 0.5), pct(&mut via, 0.99));
+    println!("direct  p50 {d50:?}  p99 {d99:?}");
+    println!("gateway p50 {v50:?}  p99 {v99:?}");
+    println!("added   p50 {:?}  p99 {:?}", v50.saturating_sub(d50), v99.saturating_sub(d99));
+}

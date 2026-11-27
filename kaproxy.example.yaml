@@ -1,0 +1,56 @@
+# KAproxy example config. Model names are placeholders: use the ones your accounts have.
+listen: 0.0.0.0:8080
+
+defaults:
+  estimate_max_tokens: 1024     # output tokens assumed at admission when a request sets none
+  anthropic_max_tokens: 4096    # sent to Anthropic when a translated request sets none
+
+providers:
+  openai:
+    kind: openai
+    api_key_env: OPENAI_API_KEY
+  anthropic:
+    kind: anthropic
+    api_key_env: ANTHROPIC_API_KEY
+    timeouts: { ttft_ms: 20000, idle_ms: 60000 }
+  local-vllm:
+    kind: openai                # any Chat Completions compatible server
+    base_url: http://gpu-pool:8000
+
+models:
+  chat-default:
+    strategy: latency_score     # latency_score | weighted_round_robin | least_inflight | affinity
+    max_inflight: 64            # when reached, requests queue by QoS class
+    max_attempts: 3
+    targets:
+      - { provider: anthropic, model: claude-sonnet-5-5, weight: 3 }
+      - { provider: openai, model: gpt-5.5-mini, tier: 1 }   # fallback tier
+  chat-cached:
+    strategy: affinity          # same conversation -> same upstream, keeps prompt caches warm
+    targets:
+      - { provider: anthropic, model: claude-sonnet-5-5 }
+      - { provider: local-vllm, model: llama-4-70b }
+
+qos:
+  classes:
+    interactive: { weight: 8, max_queue_ms: 5000 }
+    standard:    { weight: 4, max_queue_ms: 30000 }
+    batch:       { weight: 1, max_queue_ms: 300000 }
+    background:  { weight: 0, max_queue_ms: 600000 }   # only when everything else is idle
+
+tenants:
+  - id: acme
+    limits: { tokens_per_min: 2000000 }
+    apps:
+      - id: support-bot
+        class: interactive
+        limits: { tokens_per_min: 400000, requests_per_min: 600, max_concurrency: 50 }
+        allow_models: [chat-default, chat-cached]
+        keys:
+          # generate with: kaproxy gen-key
+          - { id: support-bot-1, sha256: 3f1f2d0c0b7d1f1b8b6f4d6e0a9c2e8b1d3a5c7e9f0b2d4f6a8c0e2a4c6e8f0a }
+      - id: nightly-etl
+        class: batch
+        limits: { tokens_per_min: 1000000 }
+        keys:
+          - { id: etl-1, key_env: KAPROXY_ETL_KEY }

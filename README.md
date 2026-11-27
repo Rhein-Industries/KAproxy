@@ -1,0 +1,136 @@
+# KAproxy
+
+A QoS-first AI API gateway in Rust. One static binary that sits between your apps and LLM providers and decides **who gets capacity, when, and from which upstream**.
+
+- **App auth**: tenant → app → virtual key. Keys are stored as SHA-256 hashes; provider keys never reach apps.
+- **QoS**: priority classes (`interactive`, `standard`, `batch`, `background`) with weighted fair queuing between classes and deficit round-robin between apps inside a class. Token and request budgets per tenant and app, estimated up front and reconciled with real usage. Requests wait for capacity when their deadline allows instead of getting an instant 429.
+- **Load balancing**: latency-, load- and quota-aware routing (EWMA time-to-first-token, in-flight requests, error rate, remaining provider quota from rate-limit headers), circuit breakers, tiered fallback, and failover that is only ever done before the first byte reaches the client.
+- **Formats**: OpenAI Chat Completions and Anthropic Messages, streaming and non-streaming, in any combination. Same-family traffic is passed through; cross-family traffic is translated through a canonical IR (tools, tool results, images, system prompts, stop reasons, usage and cached tokens).
+
+Design background: [concept doc](https://claude.ai/artifact/Prv5oqc5zgXmMvQnx76LDw). This repository implements phase 0 and phase 1 of its roadmap, plus the core of phase 2 (classes, fair queues, deadlines).
+
+## Quick start
+
+```sh
+cargo build --release
+./target/release/kaproxy gen-key            # prints a key and its sha256
+cp kaproxy.example.yaml kaproxy.yaml        # put the sha256 under an app's keys
+export OPENAI_API_KEY=... ANTHROPIC_API_KEY=...
+./target/release/kaproxy check -c kaproxy.yaml
+./target/release/kaproxy serve -c kaproxy.yaml
+```
+
+Point any SDK at the gateway with your virtual key:
+
+```sh
+# OpenAI SDK shape. "chat-default" is a model alias from the config; it may be served by Anthropic.
+curl localhost:8080/v1/chat/completions -H "Authorization: Bearer $KAPROXY_KEY" \
+  -d '{"model":"chat-default","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+
+# Anthropic SDK shape, same alias, possibly served by OpenAI.
+curl localhost:8080/v1/messages -H "x-api-key: $KAPROXY_KEY" -H "anthropic-version: 2023-06-01" \
+  -d '{"model":"chat-default","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+`kill -HUP <pid>` reloads the config atomically. In-flight requests finish on the config they started with; an invalid config is rejected and the old one stays live.
+
+## Endpoints
+
+| Path | Purpose |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI Chat Completions (stream and non-stream) |
+| `POST /v1/messages` | Anthropic Messages (stream and non-stream) |
+| `GET /v1/models` | Aliases this key may use (Anthropic shape if `anthropic-version` is sent) |
+| `GET /metrics` | Prometheus metrics |
+| `GET /healthz` | Liveness |
+
+Request headers the gateway understands:
+
+| Header | Effect |
+|---|---|
+| `x-kaproxy-class` | Lower the request's QoS class (it can never be raised above the app's class) |
+| `x-kaproxy-deadline-ms` | Max time to wait for admission and scheduling (capped by the class's `max_queue_ms`) |
+| `x-kaproxy-affinity` | Explicit key for the `affinity` strategy |
+
+Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy-attempts`, `x-kaproxy-class`, `x-kaproxy-queue-ms`.
+
+## How a request flows
+
+1. **Authenticate**: `Authorization: Bearer` or `x-api-key` → hashed lookup → principal (tenant, app, key, class).
+2. **Authorize**: the app's `allow_models` list.
+3. **Estimate**: about 4 bytes per input token, plus `max_tokens` (or `defaults.estimate_max_tokens`).
+4. **Admit**: tenant and app token buckets, request buckets and concurrency caps, checked and charged atomically. If a bucket is short, the request waits for refill when that fits in its deadline; otherwise it gets 429 with `retry-after`.
+5. **Schedule**: if the model pool has `max_inflight` and is full, the request queues in its class. Classes are served by stride scheduling on estimated tokens (weights default to 8/4/1/0), apps within a class by deficit round-robin. Weight-0 classes run only when the others are idle. If the deadline passes first, the request gets 503 with `retry-after`.
+6. **Route**: pick a target in the lowest healthy tier with the pool's strategy.
+7. **Translate**: same family means passthrough (only `model` is rewritten); otherwise IR translation.
+8. **Upstream with failover**: connect errors, timeouts, 401/403/404/408/409/429/5xx move to the next target. A 429's `retry-after` cools that target; three consecutive failures open its circuit breaker with exponential cool-down. Streaming responses are committed only after the first upstream chunk arrives within `ttft_ms`. After that, a broken or idle stream ends with a clean error event in the client's format. It is never spliced from another upstream.
+9. **Settle**: actual usage (from the response, or from stream usage events) replaces the estimate in the buckets; metrics and a structured log line are emitted. For OpenAI passthrough streams the gateway asks upstream for usage and strips that extra chunk if the client did not ask for it.
+
+### Load-balancing strategies
+
+| `strategy` | Behaviour |
+|---|---|
+| `latency_score` (default) | Power of two choices on `ewma_ttft × (1 + in_flight) × (1 + 4·error_rate) × quota_penalty / weight`. Targets under 20% remaining provider quota are penalised before they start returning 429s. |
+| `weighted_round_robin` | Smooth weighted round-robin |
+| `least_inflight` | Fewest estimated in-flight tokens per unit of weight |
+| `affinity` | Weighted rendezvous hashing on app + system prompt + first message (or `x-kaproxy-affinity`), so conversations keep hitting the same provider prompt cache |
+
+## Configuration
+
+See [`kaproxy.example.yaml`](kaproxy.example.yaml). The main pieces are:
+
+- `providers`: `kind: openai | anthropic`, `base_url`, `api_key` or `api_key_env`, extra `headers`, and `timeouts` (`connect_ms`, `ttft_ms`, `idle_ms`, `request_ms`). Use `kind: openai` for any Chat Completions compatible server (vLLM, SGLang, Ollama's `/v1`, Groq, Mistral and so on).
+- `models`: alias → `strategy`, optional `max_inflight` (enables QoS queuing for that pool), `max_attempts`, and `targets` with `provider`, `model`, `weight` and `tier`.
+- `tenants[].apps[]`: `class`, `limits` (`tokens_per_min`, `requests_per_min`, `max_concurrency`), `allow_models`, and `keys` (`sha256`, or `key` / `key_env` for development).
+- `qos.classes`: `weight` and `max_queue_ms` per class.
+
+## Metrics
+
+`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`.
+
+## Defaults chosen for the concept doc's open questions
+
+These were picked so the work could start. Each is easy to revisit.
+
+| Question | Default in this build |
+|---|---|
+| Where does it run first? | Self-hosted single binary on a VM or laptop; the Dockerfile builds a distroless image that also runs on Kubernetes. No Helm chart yet. |
+| Providers on day one? | OpenAI Chat Completions (which also covers OpenAI-compatible servers such as vLLM and Ollama) and Anthropic Messages. Responses API, Gemini, Bedrock, Vertex and Azure come later. |
+| Realtime voice in v1? | No, deferred to phase 3 as the roadmap suggests. |
+| Budgets for chargeback or external billing? | Internal chargeback: token budgets per tenant and app, with usage in metrics and logs. Dollar budgets are not built yet. |
+| hyper + tower or Pingora? | hyper + tower, through axum on the server side and reqwest (hyper, rustls, HTTP/2) for upstreams. |
+| Logging policy for prompts? | Prompts and completions are never logged or stored. Logs carry only tenant, app, key id, model, target, class, outcome, token counts and duration. |
+
+## Status against the roadmap
+
+| Item | Status |
+|---|---|
+| Passthrough proxy, OpenAI + Anthropic, SSE streaming, virtual keys (phase 0) | Done |
+| Overhead under 1 ms P99 (phase 0 gate) | Met in-process: about 0.18 ms P50 and 0.28 ms P99 added (`cargo test --release --test overhead -- --ignored --nocapture`) |
+| IR + format adapters (phase 1) | Done for OpenAI Chat Completions ↔ Anthropic Messages |
+| Pools, latency-aware LB, safe failover (phase 1) | Done |
+| Token buckets (phase 1) | Done: hierarchical tenant → app, tokens + requests + concurrency |
+| Prometheus (phase 1) | Done. OpenTelemetry traces are not wired up yet (structured JSON logs only). |
+| QoS classes, fair queues, deadlines (phase 2) | Done. Degradation ladder, adaptive (AIMD) upstream limits and dollar budgets are not built yet. |
+| JWT/OIDC, mTLS, CEL policies (phase 2) | Not built |
+| Redis-backed cluster, Bedrock/Vertex/Azure, MCP/A2A, realtime, admin API (phase 3) | Not built |
+
+Known limitations:
+
+- Passthrough parses and re-serialises the JSON body to rewrite `model`. A lazy byte-level rewrite would save some microseconds.
+- Token estimation is a byte heuristic. There is no tokenizer yet.
+- A config reload resets buckets and balancer stats.
+- All state lives in one process; there is no clustering yet.
+- Fields with no equivalent on the other side (for example `response_format`, `top_k`, Anthropic server tools, and reasoning without a signature) are dropped when translating between families and logged at debug level.
+
+## Development
+
+```sh
+cargo test                 # 31 unit tests + 19 end-to-end tests against mock OpenAI/Anthropic upstreams
+cargo clippy --all-targets
+cargo test --release --test overhead -- --ignored --nocapture
+```
+
+Layout: `src/ir.rs` (canonical IR), `src/adapters/` (per-family codecs), `src/sse.rs`, `src/auth.rs`, `src/ratelimit.rs`, `src/qos.rs` (scheduler), `src/lb.rs` (targets, stats, strategies), `src/server.rs` (pipeline), `src/runtime.rs`, `src/config.rs`.
+
+License: Apache-2.0.
