@@ -2,6 +2,15 @@
 
 A QoS-first AI API gateway in Rust. One static binary that sits between your apps and LLM providers and decides **who gets capacity, when, and from which upstream**.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-dark.svg">
+    <img src="docs/img/architecture-light.svg" width="100%" alt="KAproxy architecture: apps and agents call the gateway with OpenAI, Anthropic, Gemini, MCP, A2A or realtime protocols. The gateway authenticates, authorizes, checks the cache, admits against budgets, schedules by QoS class, routes, translates and calls an upstream with failover. Redis, Prometheus and an OpenTelemetry collector sit beside it.">
+  </picture>
+</p>
+
+More pictures: [request lifecycle](#how-a-request-flows) · [QoS scheduling](#qos-scheduling) · [failover](#failover) · [formats](#formats-and-translation) · [auth and tenancy](#auth-and-tenancy) · [deployment](#cluster-mode) · [MCP gateway](#mcp-gateway)
+
 - **App auth**: tenant → app → credential. Credentials can be virtual keys (stored as SHA-256 hashes, with optional expiry and per-key model scope), OIDC/JWT tokens (HS256 or JWKS with RS/ES/EdDSA), or mTLS client certificates (SPIFFE IDs, DNS SANs, CN). Per-app policies use declarative limits plus CEL rules, and limits can apply per end user. An admin API creates and revokes keys at runtime. Provider keys never reach apps.
 - **QoS**: priority classes (`interactive`, `standard`, `batch`, `background`) with weighted fair queuing between classes and deficit round-robin between apps inside a class. Token and request budgets per tenant and app, estimated up front and reconciled with real usage. Requests wait for capacity when their deadline allows instead of getting an instant 429.
 - **Load balancing**: latency-, load- and quota-aware routing (EWMA time-to-first-token, in-flight requests, error rate, remaining provider quota from rate-limit headers), circuit breakers, tiered fallback, and failover that is only ever done before the first byte reaches the client.
@@ -83,6 +92,32 @@ Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy
 
 ## How a request flows
 
+```mermaid
+flowchart TD
+    REQ(["Request"]) --> AUTH["1 · Authenticate<br/>virtual key, JWT or mTLS"]
+    AUTH -- "no valid credential" --> R401["401"]:::err
+    AUTH -- "principal" --> AUTHZ["2 · Authorize<br/>allow_models, policy, CEL rules"]
+    AUTHZ -- "violation" --> R403["403"]:::err
+    AUTHZ -- "allowed" --> CACHE["3 · Estimate, then look in the cache<br/>exact match first, then semantic if enabled"]
+    CACHE -- "hit" --> HIT(["Replay the stored response<br/>no budget, no upstream call"]):::ok
+    CACHE -- "miss or cache off" --> ADMIT["4 · Admit<br/>token, request, dollar and concurrency limits<br/>waits for refill while the deadline allows<br/>moves to degrade_to when dollars run short"]
+    ADMIT -- "still no room" --> R429["429 + retry-after"]:::err
+    ADMIT -- "charged" --> SCHED["5 · Schedule<br/>is a pool slot free?"]
+    SCHED -- "full" --> QUEUE["Try degrade_to,<br/>else queue by QoS class"]
+    QUEUE -- "deadline passed" --> R503["503 + retry-after"]:::err
+    QUEUE -- "slot granted" --> ROUTE
+    SCHED -- "yes" --> ROUTE["6 · Route<br/>pick a target in the<br/>lowest healthy tier"]
+    ROUTE --> XLATE["7 · Translate<br/>passthrough or IR"]
+    XLATE --> UP["8 · Call upstream"]
+    UP -- "retryable error<br/>before the first byte" --> ROUTE
+    UP -- "attempts used up" --> R502["502"]:::err
+    UP -- "first byte arrived" --> RESP(["Response goes to the client"]):::ok
+    RESP --> SETTLE["9 · Settle<br/>real usage replaces the estimate"]
+
+    classDef err fill:#cf222e,stroke:#a40e26,color:#ffffff
+    classDef ok fill:#1a7f37,stroke:#116329,color:#ffffff
+```
+
 1. **Authenticate**: `Authorization: Bearer` or `x-api-key`. A JWT is verified against the issuers configured on apps. Anything else is a hashed key lookup (config keys, then runtime keys), with expiry and revocation checks. With no token, a verified client certificate is matched against `mtls` subjects. The result is a principal: tenant, app, key, class and end user.
 2. **Authorize**: the app's `allow_models`, narrowed by the key's `allow_models`, then the app's `policy` (`max_tokens`, `max_request_bytes`, `allow_tools`, `deny_tools`, `stream`, and CEL `rules`). Violations return 403.
 3. **Estimate**: about 4 bytes per input token, plus `max_tokens` (or `defaults.estimate_max_tokens`).
@@ -96,6 +131,36 @@ Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy
    With `hedge_after_ms`, an interactive request whose first target has not answered in time is raced against a second target; the loser is cancelled. With `adaptive`, each 429/503/504/529 or timeout cuts the pool's `max_inflight` by 30% and each success raises it by 1/limit, between `min` and `max`.
 9. **Settle**: actual usage (from the response, or from stream usage events) replaces the estimate in the buckets; metrics and a structured log line are emitted. For OpenAI passthrough streams the gateway asks upstream for usage and strips that extra chunk if the client did not ask for it.
 
+### QoS scheduling
+
+A pool with `max_inflight` hands out slots. When all slots are taken, requests wait in their class, and the scheduler decides who gets the next free slot.
+
+```mermaid
+flowchart LR
+    subgraph Q["Waiting requests, one queue per class"]
+        direction TB
+        I["<b>interactive</b> · weight 8<br/>app A, app B, app C"]
+        S["<b>standard</b> · weight 4<br/>app D, app E"]
+        B["<b>batch</b> · weight 1<br/>app F"]
+        G["<b>background</b> · weight 0<br/>only when the others are idle"]
+    end
+    I & S & B & G --> SCH{{"Stride scheduler<br/>shares slots by weight,<br/>counted in estimated tokens"}}
+    SCH --> SLOTS["Pool slots<br/>max_inflight,<br/>tuned by AIMD"]
+    SLOTS --> T["Targets"]
+```
+
+Inside a class, apps take turns by deficit round-robin, so one busy app cannot starve the others. A request that is still queued when its deadline passes gets a 503 with `retry-after`.
+
+The ladder below shows what happens to a request as capacity or budget runs short. Each step is tried before the next.
+
+```mermaid
+flowchart LR
+    A["Serve now<br/>on the requested alias"] --> B["Wait<br/>for bucket refill or a pool slot,<br/>up to the deadline"]
+    B --> C["Degrade<br/>to the cheaper or less busy<br/>degrade_to alias"]
+    C --> D["Reject<br/>429 or 503 with retry-after"]:::err
+    classDef err fill:#cf222e,stroke:#a40e26,color:#ffffff
+```
+
 ### Load-balancing strategies
 
 | `strategy` | Behaviour |
@@ -104,6 +169,90 @@ Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy
 | `weighted_round_robin` | Smooth weighted round-robin |
 | `least_inflight` | Fewest estimated in-flight tokens per unit of weight |
 | `affinity` | Weighted rendezvous hashing on app + system prompt + first message (or `x-kaproxy-affinity`), so conversations keep hitting the same provider prompt cache |
+
+### Failover
+
+Failover only happens before the first byte reaches the client. After that the stream is committed to one upstream.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant K as KAproxy
+    participant A as Target A
+    participant B as Target B
+    C->>K: POST /v1/chat/completions (stream)
+    Note over K: Pick A with the pool's strategy
+    K->>A: request
+    A--xK: 429, retry-after 20
+    Note over K,A: A cools down for 20 s.<br/>Three failures in a row open its circuit breaker.
+    K->>B: same request, translated for B if needed
+    B-->>K: first chunk, within ttft_ms
+    Note over K: Committed, no more failover
+    K-->>C: 200, x-kaproxy-target: B, x-kaproxy-attempts: 2
+    B-->>K: more chunks, then usage
+    K-->>C: more chunks, in the client's format
+    Note over K: Settle real usage into the budgets
+```
+
+With `hedge_after_ms`, an interactive request does not wait for A to fail: if A is slow, B is started in parallel and the first to answer wins.
+
+### Formats and translation
+
+Clients keep the SDK they already use. A request that lands on a provider of the same family is passed through; any other combination goes through the canonical IR.
+
+```mermaid
+flowchart LR
+    subgraph CL["Client API shape"]
+        direction TB
+        CO["OpenAI<br/>Chat Completions"]
+        CA["Anthropic<br/>Messages"]
+        CG["Gemini<br/>generateContent"]
+    end
+    subgraph UP["Upstream family"]
+        direction TB
+        PO["OpenAI, Azure OpenAI,<br/>compatible servers"]
+        PA["Anthropic, AWS Bedrock,<br/>Claude on Vertex AI"]
+        PG["Google Gemini,<br/>Gemini on Vertex AI"]
+    end
+    CO == "passthrough" ==> PO
+    CA == "passthrough" ==> PA
+    CG == "passthrough" ==> PG
+    CO & CA & CG -. "other family" .-> IR(("Canonical<br/>IR"))
+    IR -.-> PO & PA & PG
+```
+
+## Auth and tenancy
+
+Every credential belongs to an app, and every app belongs to a tenant. Limits and budgets apply at each level, so a request must fit inside its end user's, its app's and its tenant's allowance. The example below is the shape of [`kaproxy.example.yaml`](kaproxy.example.yaml).
+
+```mermaid
+flowchart TD
+    T["<b>Tenant</b> acme<br/>2M tokens/min · $5,000/month"]
+    T --> A1["<b>App</b> support-bot<br/>interactive · $100/day<br/>policy: max_tokens, deny_tools, CEL"]
+    T --> A2["<b>App</b> web-frontend<br/>interactive<br/>per end user: 20k tokens/min"]
+    T --> A3["<b>App</b> batch-workers<br/>batch"]
+    A1 --> K1(["Virtual key<br/>stored as SHA-256"])
+    A2 --> K2(["JWT from your IdP<br/>end user from a claim"])
+    A3 --> K3(["mTLS client certificate<br/>SPIFFE ID"])
+```
+
+A request carries one credential. Whichever kind it is, the result is the same principal, and everything after that point works on the principal alone.
+
+```mermaid
+flowchart LR
+    K["Virtual key<br/>Bearer or x-api-key"] --> KC["Hash and look up<br/>config keys, then runtime keys<br/>check expiry and revocation"]
+    J["JWT<br/>HS256, or RS/ES/EdDSA via JWKS"] --> JC["Verify signature,<br/>issuer and audience"]
+    M["Client certificate<br/>when no token is sent"] --> MC["Match SPIFFE ID, DNS SAN or CN<br/>against the app's subjects"]
+    KC & JC & MC --> P(["<b>Principal</b><br/>tenant · app · key · class · end user"])
+    P --> Z["Authorize<br/>app allow_models, narrowed by the key<br/>then policy limits and CEL rules"]
+    Z --> L["Admit<br/>tenant, app and end-user limits"]
+    KC & JC & MC -. "fails" .-> E["401"]:::err
+    Z -. "violation" .-> F["403"]:::err
+    classDef err fill:#cf222e,stroke:#a40e26,color:#ffffff
+```
+
+Provider keys stay inside the gateway. Apps only ever hold their own credential.
 
 ## Configuration
 
@@ -132,6 +281,24 @@ cluster:
   sync_interval_ms: 100
 ```
 
+```mermaid
+flowchart TB
+    APPS["Apps and agents"] --> LB["Load balancer"]
+    LB --> GW
+    subgraph GW["KAproxy instances, same config, any number"]
+        direction LR
+        K1["kaproxy 1<br/>local buckets"]
+        K2["kaproxy 2<br/>local buckets"]
+        K3["kaproxy N<br/>local buckets"]
+    end
+    GW --> UP["LLM providers<br/>and MCP servers"]
+    GW <-. "background sync every 100 ms<br/>never on the request path" .-> R[("Redis<br/>shared buckets, budgets,<br/>runtime keys, revocations")]
+    GW -. "OTLP traces" .-> OT["OTel collector"]
+    PR["Prometheus"] -. "scrapes /metrics" .-> GW
+```
+
+A single instance needs none of this: one binary and one YAML file, with Redis left out.
+
 Each instance admits requests against its local buckets, so Redis is never on the request path. Every sync interval, one pipelined round trip per instance sends the net charge of each active limiter to Redis. A Lua script there applies the charge to a shared token bucket, refilled by Redis server time, and returns the shared level, which the instance adopts. Charges made while the sync is in flight are kept. If a sync fails, the charges are queued for the next one.
 
 Runtime keys and revocations made through the admin API are written to a Redis hash and set with a version counter. Every instance reloads its key store when the version changes. The first instance to connect seeds Redis from its local `admin.key_store` file.
@@ -156,6 +323,30 @@ tenants:
           deny_resources: ["docs__file:///internal/*"]
           calls_per_min: 120
 ```
+
+```mermaid
+sequenceDiagram
+    participant C as MCP client
+    participant K as KAproxy /mcp
+    participant G as github server
+    participant D as docs server
+    C->>K: tools/list, with the app's key
+    par every allowed server
+        K->>G: tools/list
+    and
+        K->>D: tools/list
+    end
+    K-->>C: github__… and docs__… tools, filtered by the app's globs
+    C->>K: tools/call github__list_issues
+    Note over K: deny globs, then allow globs, then rate limit
+    K->>G: tools/call list_issues, with the upstream token
+    G-->>K: result
+    K-->>C: result
+    C->>K: tools/call github__delete_repo
+    K-->>C: error -32001, the call never reaches the upstream
+```
+
+Prompts and resources go through the same checks with their own globs.
 
 Point any MCP client at `https://gateway/mcp` with the app's key as a bearer token. The gateway handles `initialize`, `ping`, `tools/list` and `tools/call`. `tools/list` queries every allowed server concurrently and follows pagination. Results are cached for `tools_ttl_ms`, and a server that fails is skipped rather than failing the whole list. `tools/call` checks the deny globs, then the allow globs, then the rate limit, and forwards the call with the original tool name. A tool that is not allowed returns JSON-RPC error `-32001`, and a rate-limited call returns `-32002` with `retry_after_ms`. Calls the policy refuses never reach the upstream.
 

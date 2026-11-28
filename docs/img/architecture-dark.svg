@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 596" width="1200" height="596" role="img" aria-labelledby="t d">
+<title id="t">KAproxy architecture at a glance</title>
+<desc id="d">Apps and agents call KAproxy with OpenAI, Anthropic, Gemini, MCP, A2A or realtime protocols. KAproxy authenticates, authorizes, checks the cache, admits against budgets, schedules by QoS class, routes, translates and calls an upstream provider with failover. Redis, Prometheus and an OpenTelemetry collector sit beside it.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:#f0f6fc}
+.h{font-size:11px;font-weight:600;letter-spacing:.09em;fill:#9198a1}
+.t{font-size:13.5px;font-weight:600}
+.s{font-size:11px;fill:#9198a1}
+.m{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:10.5px;fill:#9198a1}
+.tag{font-size:9.5px;font-weight:600;fill:#8b93ff}
+.n{font-size:11px;font-weight:700;fill:#0d1117}
+.side{fill:#151b23;stroke:#3d444d}
+.chip{fill:#0d1117;stroke:#3d444d}
+.pr{stroke:#8b93ff;stroke-dasharray:5 4}
+.ln{stroke:#6e7681;stroke-width:1.5;fill:none}
+.flow{stroke:#8b93ff;stroke-width:1.75;fill:none}
+</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#6e7681"/></marker><marker id="b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8b93ff"/></marker></defs>
+<text x="24" y="32" class="h">YOUR APPS AND AGENTS</text>
+<rect x="24" y="48" width="220" height="62" rx="8" class="side"/>
+<text x="38" y="75.0" class="t">OpenAI SDKs</text>
+<text x="38" y="92.0" class="m">POST /v1/chat/completions</text>
+<rect x="24" y="122" width="220" height="62" rx="8" class="side"/>
+<text x="38" y="149.0" class="t">Anthropic SDKs</text>
+<text x="38" y="166.0" class="m">POST /v1/messages</text>
+<rect x="24" y="196" width="220" height="62" rx="8" class="side"/>
+<text x="38" y="223.0" class="t">Gemini SDKs</text>
+<text x="38" y="240.0" class="m">POST …:generateContent</text>
+<rect x="24" y="270" width="220" height="62" rx="8" class="side"/>
+<text x="38" y="297.0" class="t">MCP clients</text>
+<text x="38" y="314.0" class="m">POST /mcp</text>
+<rect x="24" y="344" width="220" height="62" rx="8" class="side"/>
+<text x="38" y="371.0" class="t">A2A agents</text>
+<text x="38" y="388.0" class="m">POST /a2a/{agent}</text>
+<rect x="24" y="418" width="220" height="62" rx="8" class="side"/>
+<text x="38" y="445.0" class="t">Realtime voice</text>
+<text x="38" y="462.0" class="m">WS /v1/realtime</text>
+<path class="ln" d="M262 79V449"/>
+<path class="ln" d="M244 79H262"/>
+<path class="ln" d="M244 153H262"/>
+<path class="ln" d="M244 227H262"/>
+<path class="ln" d="M244 301H262"/>
+<path class="ln" d="M244 375H262"/>
+<path class="ln" d="M244 449H262"/>
+<path class="ln" d="M262 264H278" marker-end="url(#a)"/>
+<text x="956" y="32" class="h">UPSTREAMS</text>
+<rect x="956" y="48.0" width="220" height="48" rx="8" class="side"/>
+<text x="970" y="68.0" class="t">OpenAI and compatible</text>
+<text x="970" y="85.0" class="s">vLLM, Ollama, Groq, Mistral …</text>
+<rect x="956" y="103.2" width="220" height="48" rx="8" class="side"/>
+<text x="970" y="123.2" class="t">Anthropic</text>
+<text x="970" y="140.2" class="s">Messages API</text>
+<rect x="956" y="158.4" width="220" height="48" rx="8" class="side"/>
+<text x="970" y="178.4" class="t">Google Gemini</text>
+<text x="970" y="195.4" class="s">generateContent</text>
+<rect x="956" y="213.6" width="220" height="48" rx="8" class="side"/>
+<text x="970" y="233.6" class="t">Azure OpenAI</text>
+<text x="970" y="250.6" class="s">deployments</text>
+<rect x="956" y="268.8" width="220" height="48" rx="8" class="side"/>
+<text x="970" y="288.8" class="t">AWS Bedrock</text>
+<text x="970" y="305.8" class="s">SigV4, binary event stream</text>
+<rect x="956" y="324.0" width="220" height="48" rx="8" class="side"/>
+<text x="970" y="344.0" class="t">Google Vertex AI</text>
+<text x="970" y="361.0" class="s">Gemini and Claude models</text>
+<rect x="956" y="379.2" width="220" height="48" rx="8" class="side"/>
+<text x="970" y="399.2" class="t">MCP servers</text>
+<text x="970" y="416.2" class="s">Streamable HTTP</text>
+<rect x="956" y="434.4" width="220" height="48" rx="8" class="side"/>
+<text x="970" y="454.4" class="t">Remote A2A agents</text>
+<text x="970" y="471.4" class="s">JSON-RPC</text>
+<path class="ln" d="M938 72.0V458.4"/>
+<path class="ln" d="M920 264H938"/>
+<path class="ln" d="M938 72.0H954" marker-end="url(#a)"/>
+<path class="ln" d="M938 127.2H954" marker-end="url(#a)"/>
+<path class="ln" d="M938 182.4H954" marker-end="url(#a)"/>
+<path class="ln" d="M938 237.6H954" marker-end="url(#a)"/>
+<path class="ln" d="M938 292.8H954" marker-end="url(#a)"/>
+<path class="ln" d="M938 348.0H954" marker-end="url(#a)"/>
+<path class="ln" d="M938 403.2H954" marker-end="url(#a)"/>
+<path class="ln" d="M938 458.4H954" marker-end="url(#a)"/>
+<rect x="280" y="48" width="640" height="432" rx="14" fill="#14182b" stroke="#8b93ff" stroke-width="1.5"/>
+<text x="300" y="84" style="font-size:21px;font-weight:700">KAproxy</text>
+<text x="900" y="84" text-anchor="end" class="s" style="font-size:12.5px">one static Rust binary, about 0.2 ms added per request</text>
+<text x="300" y="116" class="h">EVERY LLM REQUEST, IN ORDER</text>
+<rect x="300" y="128" width="138" height="76" rx="8" class="chip"/>
+<circle cx="319" cy="148" r="10" fill="#8b93ff"/>
+<text x="319" y="152" text-anchor="middle" class="n">1</text>
+<text x="336" y="152.5" class="t">Authenticate</text>
+<text x="311" y="175" class="s">virtual key, JWT</text>
+<text x="311" y="190" class="s">or mTLS certificate</text>
+<rect x="454" y="128" width="138" height="76" rx="8" class="chip"/>
+<circle cx="473" cy="148" r="10" fill="#8b93ff"/>
+<text x="473" y="152" text-anchor="middle" class="n">2</text>
+<text x="490" y="152.5" class="t">Authorize</text>
+<text x="465" y="175" class="s">allowed models,</text>
+<text x="465" y="190" class="s">policy and CEL rules</text>
+<rect x="608" y="128" width="138" height="76" rx="8" class="chip"/>
+<circle cx="627" cy="148" r="10" fill="#8b93ff"/>
+<text x="627" y="152" text-anchor="middle" class="n">3</text>
+<text x="644" y="152.5" class="t">Cache</text>
+<text x="619" y="175" class="s">exact match, then</text>
+<text x="619" y="190" class="s">semantic if enabled</text>
+<rect x="762" y="128" width="138" height="76" rx="8" class="chip"/>
+<circle cx="781" cy="148" r="10" fill="#8b93ff"/>
+<text x="781" y="152" text-anchor="middle" class="n">4</text>
+<text x="798" y="152.5" class="t">Admit</text>
+<text x="773" y="175" class="s">token, request and</text>
+<text x="773" y="190" class="s">dollar budgets</text>
+<rect x="300" y="230" width="138" height="76" rx="8" class="chip"/>
+<circle cx="319" cy="250" r="10" fill="#8b93ff"/>
+<text x="319" y="254" text-anchor="middle" class="n">5</text>
+<text x="336" y="254.5" class="t">Schedule</text>
+<text x="311" y="277" class="s">4 QoS classes,</text>
+<text x="311" y="292" class="s">fair queues, deadlines</text>
+<rect x="454" y="230" width="138" height="76" rx="8" class="chip"/>
+<circle cx="473" cy="250" r="10" fill="#8b93ff"/>
+<text x="473" y="254" text-anchor="middle" class="n">6</text>
+<text x="490" y="254.5" class="t">Route</text>
+<text x="465" y="277" class="s">latency, load, quota,</text>
+<text x="465" y="292" class="s">circuit breakers</text>
+<rect x="608" y="230" width="138" height="76" rx="8" class="chip"/>
+<circle cx="627" cy="250" r="10" fill="#8b93ff"/>
+<text x="627" y="254" text-anchor="middle" class="n">7</text>
+<text x="644" y="254.5" class="t">Translate</text>
+<text x="619" y="277" class="s">passthrough, or via</text>
+<text x="619" y="292" class="s">the canonical IR</text>
+<rect x="762" y="230" width="138" height="76" rx="8" class="chip"/>
+<circle cx="781" cy="250" r="10" fill="#8b93ff"/>
+<text x="781" y="254" text-anchor="middle" class="n">8</text>
+<text x="798" y="254.5" class="t">Call upstream</text>
+<text x="773" y="277" class="s">failover, hedging,</text>
+<text x="773" y="292" class="s">then settle real usage</text>
+<path class="flow" d="M438 166.0H452" marker-end="url(#b)"/>
+<path class="flow" d="M592 166.0H606" marker-end="url(#b)"/>
+<path class="flow" d="M746 166.0H760" marker-end="url(#b)"/>
+<path class="flow" d="M831.0 204V211Q831.0 217 825.0 217H375.0Q369.0 217 369.0 223V228" marker-end="url(#b)"/>
+<path class="flow" d="M438 268.0H452" marker-end="url(#b)"/>
+<path class="flow" d="M592 268.0H606" marker-end="url(#b)"/>
+<path class="flow" d="M746 268.0H760" marker-end="url(#b)"/>
+<text x="300" y="340" class="h">SAME KEYS, LIMITS AND AUDIT TRAIL FOR AGENT TRAFFIC</text>
+<rect x="300.0" y="352" width="189.3" height="52" rx="8" class="chip"/>
+<text x="314.0" y="374.0" class="t">MCP gateway</text>
+<text x="314.0" y="391.0" class="s">tools, prompts, resources</text>
+<rect x="505.3" y="352" width="189.3" height="52" rx="8" class="chip"/>
+<text x="519.3" y="374.0" class="t">A2A gateway</text>
+<text x="519.3" y="391.0" class="s">agent cards, isolated tasks</text>
+<rect x="710.7" y="352" width="189.3" height="52" rx="8" class="chip"/>
+<text x="724.7" y="374.0" class="t">Realtime relay</text>
+<text x="724.7" y="391.0" class="s">OpenAI Realtime, Gemini Live</text>
+<rect x="300" y="420" width="600" height="34" rx="17" fill="#1d2240"/>
+<text x="600.0" y="441.5" text-anchor="middle" style="font-size:12px;font-weight:500">Admin API  ·  hot config reload  ·  Prometheus metrics  ·  OpenTelemetry traces  ·  JSON logs</text>
+<rect x="280" y="520" width="300" height="56" rx="8" class="side"/>
+<text x="294" y="544.0" class="t">Redis (optional, for clusters)</text>
+<text x="294" y="561.0" class="s">shared budgets, limits and runtime keys</text>
+<path class="ln" d="M430.0 480V518" marker-end="url(#a)" marker-start="url(#a)"/>
+<rect x="596" y="520" width="154" height="56" rx="8" class="side"/>
+<text x="610" y="544.0" class="t">Prometheus</text>
+<text x="610" y="561.0" class="s">scrapes /metrics</text>
+<path class="ln" d="M673.0 480V518" marker-end="url(#a)"/>
+<rect x="766" y="520" width="154" height="56" rx="8" class="side"/>
+<text x="780" y="544.0" class="t">OTel collector</text>
+<text x="780" y="561.0" class="s">OTLP/HTTP traces</text>
+<path class="ln" d="M843.0 480V518" marker-end="url(#a)"/>
+<text x="438" y="505" class="s">background sync, every 100 ms</text>
+</svg>
