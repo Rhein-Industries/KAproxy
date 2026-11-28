@@ -92,7 +92,7 @@ pub fn reload(s: &AppState) -> anyhow::Result<()> {
     use anyhow::Context;
     let path = s.config_path.as_ref().context("no config file to reload")?;
     let cfg = crate::config::Config::load(path)?;
-    let rt = Runtime::build(&cfg)?;
+    let rt = Runtime::build_from(&cfg, Some(&s.runtime.load()))?;
     s.runtime.store(Arc::new(rt));
     tracing::info!(path = %path.display(), "config reloaded");
     Ok(())

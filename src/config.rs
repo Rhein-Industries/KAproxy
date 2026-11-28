@@ -189,6 +189,8 @@ pub struct Defaults {
     pub anthropic_max_tokens: u64,
     /// Request body limit in bytes.
     pub max_body_bytes: usize,
+    /// Most JSON-RPC messages accepted in one MCP batch; larger batches get `-32600`.
+    pub mcp_max_batch: usize,
 }
 
 impl Default for Defaults {
@@ -197,6 +199,7 @@ impl Default for Defaults {
             estimate_max_tokens: 1024,
             anthropic_max_tokens: 4096,
             max_body_bytes: 32 * 1024 * 1024,
+            mcp_max_batch: 64,
         }
     }
 }
@@ -279,7 +282,7 @@ impl Default for Timeouts {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     pub tokens_per_min: Option<u64>,
@@ -371,6 +374,10 @@ pub struct McpServerConfig {
     /// How long a server's tool list is cached.
     #[serde(default = "default_mcp_list_ttl")]
     pub tools_ttl_ms: u64,
+    /// Keep a separate upstream session per app instead of one shared by every app. Needed
+    /// for servers that keep per-session state.
+    #[serde(default)]
+    pub isolate_sessions: bool,
 }
 
 /// Per-app access to A2A agents.
@@ -434,6 +441,18 @@ impl Default for A2aGatewayConfig {
             max_body_bytes: 4 << 20,
         }
     }
+}
+
+/// A name that prefixes `__`-separated items: it must not contain `__` or start or end with
+/// `_`, or `a_` + `__` + `x` would read as `a` + `__` + `_x`.
+fn valid_prefix_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("__")
+        && !name.starts_with('_')
+        && !name.ends_with('_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn default_a2a_timeout() -> u64 {
@@ -712,23 +731,17 @@ impl Config {
             bail!("telemetry.sample_ratio must be between 0 and 1");
         }
         for name in self.mcp_servers.keys() {
-            if name.is_empty()
-                || name.contains("__")
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                bail!("mcp server name `{name}` must be [A-Za-z0-9_-] without `__`");
+            if !valid_prefix_name(name) {
+                bail!(
+                    "mcp server name `{name}` must be [A-Za-z0-9_-], without `__` and not starting or ending with `_`"
+                );
             }
         }
         for name in self.a2a_agents.keys() {
-            if name.is_empty()
-                || name.contains("__")
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                bail!("a2a agent name `{name}` must be [A-Za-z0-9_-] without `__`");
+            if !valid_prefix_name(name) {
+                bail!(
+                    "a2a agent name `{name}` must be [A-Za-z0-9_-], without `__` and not starting or ending with `_`"
+                );
             }
         }
         for t in &self.tenants {
@@ -872,6 +885,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("unknown provider"));
+    }
+
+    #[test]
+    fn server_and_agent_names_cannot_blur_the_separator() {
+        for bad in ["a_", "_a", "a__b", "", "a.b"] {
+            for section in ["mcp_servers", "a2a_agents"] {
+                let y = format!(
+                    "providers: {{}}\nmodels: {{}}\n{section}: {{ \"{bad}\": {{ url: \"http://x/\" }} }}\n"
+                );
+                assert!(Config::parse(&y).is_err(), "{section} `{bad}` accepted");
+            }
+        }
+        for ok in ["a", "a_b", "a-b", "gh2"] {
+            let y = format!(
+                "providers: {{}}\nmodels: {{}}\nmcp_servers: {{ \"{ok}\": {{ url: \"http://x/\" }} }}\n"
+            );
+            Config::parse(&y).unwrap();
+        }
     }
 
     #[test]

@@ -86,7 +86,8 @@ pub struct AppAccess {
     allow: Vec<String>,
     deny: Vec<String>,
     push: bool,
-    limiter: Option<Arc<Limiter>>,
+    /// `calls_per_min`; registered with the runtime as `{tenant}/{app}#a2a` for cluster sync.
+    pub(crate) limiter: Option<Arc<Limiter>>,
 }
 
 impl AppAccess {
@@ -846,7 +847,7 @@ pub async fn post(
         );
     };
     let Some(up) = hub.agents.get(&agent) else {
-        tracing::info!(tenant = %p.tenant, app = %p.app, key = %p.key_id, agent = %agent, outcome = "not_found", "a2a call");
+        tracing::info!(tenant = %p.tenant, app = %p.app, key = %p.key_id, agent = ?agent, outcome = "not_found", "a2a call");
         return not_found(&agent);
     };
     let mut done = Done {

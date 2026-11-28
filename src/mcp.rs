@@ -6,10 +6,10 @@
 //! namespaced as `kaproxy://{server}/{original uri}` (the original URI verbatim, so the
 //! mapping is a plain prefix that also works for RFC 6570 `uriTemplate`s); see [`ns_uri`].
 //! The gateway keeps its own session with each upstream (initialize, `Mcp-Session-Id`,
-//! re-initialize on 404) and is stateless towards clients, so any gateway instance can serve
-//! any client request.
+//! re-initialize on 404), one per server or, with `isolate_sessions`, one per app and server.
+//! It is stateless towards clients, so any gateway instance can serve any client request.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use tracing::Instrument;
 
 use crate::auth::{AuthError, Principal};
 use crate::config::{AppMcp, Config, Limits, McpServerConfig};
-use crate::ratelimit::{self, Cost, Limiter, Rejection};
+use crate::ratelimit::{self, Admission, Cost, Limiter, Rejection};
 use crate::server::AppState;
 use crate::sse::SseParser;
 
@@ -37,6 +37,13 @@ pub const URI_SCHEME: &str = "kaproxy://";
 /// How long `initialize` waits for upstream sessions to learn their capabilities.
 const INIT_WAIT: Duration = Duration::from_secs(3);
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Batch elements handled at once (in order).
+const BATCH_CONCURRENCY: usize = 8;
+/// Most items kept from one server's list (all pages together).
+pub const MAX_LIST_ITEMS: usize = 10_000;
+/// Metric label for a server, tool or prompt name the gateway does not know, so clients
+/// cannot create label values.
+pub const UNKNOWN: &str = "_unknown";
 
 #[derive(Debug)]
 pub struct RpcError {
@@ -135,7 +142,8 @@ pub struct AppAccess {
     pub tools: Globs,
     pub prompts: Globs,
     pub resources: Globs,
-    limiter: Option<Arc<Limiter>>,
+    /// `calls_per_min`; registered with the runtime as `{tenant}/{app}#mcp` for cluster sync.
+    pub(crate) limiter: Option<Arc<Limiter>>,
 }
 
 impl AppAccess {
@@ -230,13 +238,66 @@ impl Op {
     }
 }
 
-type Cached = Mutex<Option<(Instant, Arc<Vec<Value>>)>>;
+/// One server's cached list, with the item names (tools and prompts) for label checks.
+struct Listed {
+    items: Vec<Value>,
+    names: HashSet<String>,
+}
+
+type Cached = Mutex<Option<(Instant, Arc<Listed>)>>;
 
 struct Session {
     id: Option<String>,
     version: String,
     /// The upstream's `capabilities` from its `initialize` result.
     caps: Value,
+}
+
+/// Where an upstream session lives; `init_lock` makes initialization single-flight.
+#[derive(Default)]
+struct SessionSlot {
+    session: RwLock<Option<Arc<Session>>>,
+    init_lock: tokio::sync::Mutex<()>,
+}
+
+impl SessionSlot {
+    fn current(&self) -> Option<Arc<Session>> {
+        self.session.read().clone()
+    }
+
+    /// Forget `failed`, unless another task has already replaced it with a new session.
+    fn invalidate(&self, failed: &Arc<Session>) {
+        let mut g = self.session.write();
+        if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
+            *g = None;
+        }
+    }
+}
+
+/// The shared slot, or an app's own one with `isolate_sessions`.
+enum Slot<'a> {
+    Shared(&'a SessionSlot),
+    Own(Arc<SessionSlot>),
+}
+
+impl std::ops::Deref for Slot<'_> {
+    type Target = SessionSlot;
+    fn deref(&self) -> &SessionSlot {
+        match self {
+            Slot::Shared(s) => s,
+            Slot::Own(s) => s,
+        }
+    }
+}
+
+/// A reqwest error for clients: without the upstream URL, which may carry secrets. The full
+/// error is logged.
+fn send_error(server: &str, what: &str, e: reqwest::Error) -> RpcError {
+    tracing::warn!(server, error = %e, "mcp upstream {what} failed");
+    RpcError::new(
+        -32603,
+        format!("mcp server `{server}` {what}: {}", e.without_url()),
+    )
 }
 
 pub struct Upstream {
@@ -248,9 +309,12 @@ pub struct Upstream {
     list_ttl: Duration,
     max_response: usize,
     client: reqwest::Client,
-    session: RwLock<Option<Arc<Session>>>,
-    init_lock: tokio::sync::Mutex<()>,
+    shared: SessionSlot,
+    /// Per-app sessions (keyed by `tenant/app`) when `isolate_sessions` is set.
+    isolated: Option<dashmap::DashMap<Arc<str>, Arc<SessionSlot>>>,
     lists: [Cached; 4],
+    /// Single-flight list refreshes, one per list kind.
+    refresh: [tokio::sync::Mutex<()>; 4],
     next_id: AtomicU64,
 }
 
@@ -275,9 +339,10 @@ impl Upstream {
                 .connect_timeout(Duration::from_secs(5))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .build()?,
-            session: RwLock::new(None),
-            init_lock: tokio::sync::Mutex::new(()),
+            shared: SessionSlot::default(),
+            isolated: c.isolate_sessions.then(Default::default),
             lists: Default::default(),
+            refresh: Default::default(),
             next_id: AtomicU64::new(1),
         })
     }
@@ -326,8 +391,10 @@ impl Upstream {
             let mut buf = Vec::new();
             let mut body = resp.bytes_stream();
             while let Some(chunk) = body.next().await {
-                let chunk =
-                    chunk.map_err(|e| RpcError::new(-32603, format!("upstream body: {e}")))?;
+                let chunk = chunk.map_err(|e| {
+                    tracing::warn!(error = %e, "mcp upstream body failed");
+                    RpcError::new(-32603, format!("upstream body: {}", e.without_url()))
+                })?;
                 if buf.len() + chunk.len() > max {
                     return Err(too_big());
                 }
@@ -345,8 +412,10 @@ impl Upstream {
         let mut body = resp.bytes_stream();
         let mut seen = 0usize;
         while let Some(chunk) = body.next().await {
-            let chunk =
-                chunk.map_err(|e| RpcError::new(-32603, format!("upstream stream: {e}")))?;
+            let chunk = chunk.map_err(|e| {
+                tracing::warn!(error = %e, "mcp upstream stream failed");
+                RpcError::new(-32603, format!("upstream stream: {}", e.without_url()))
+            })?;
             seen += chunk.len();
             if seen > max {
                 return Err(too_big());
@@ -365,12 +434,34 @@ impl Upstream {
         ))
     }
 
-    async fn ensure_session(&self) -> Result<Arc<Session>, RpcError> {
-        if let Some(s) = self.session.read().clone() {
+    fn slot(&self, app: &Arc<str>) -> Slot<'_> {
+        match &self.isolated {
+            None => Slot::Shared(&self.shared),
+            Some(m) => Slot::Own(match m.get(app) {
+                Some(s) => s.clone(),
+                None => m.entry(app.clone()).or_default().clone(),
+            }),
+        }
+    }
+
+    /// Whether `app` has an upstream session (so `initialize` needs no upstream call).
+    fn has_session(&self, app: &Arc<str>) -> bool {
+        match &self.isolated {
+            None => self.shared.session.read().is_some(),
+            Some(m) => m.get(app).is_some_and(|s| s.session.read().is_some()),
+        }
+    }
+
+    async fn ensure_session(&self, app: &Arc<str>) -> Result<Arc<Session>, RpcError> {
+        self.session_in(&self.slot(app)).await
+    }
+
+    async fn session_in(&self, slot: &SessionSlot) -> Result<Arc<Session>, RpcError> {
+        if let Some(s) = slot.current() {
             return Ok(s);
         }
-        let _g = self.init_lock.lock().await;
-        if let Some(s) = self.session.read().clone() {
+        let _g = slot.init_lock.lock().await;
+        if let Some(s) = slot.current() {
             return Ok(s);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -379,12 +470,11 @@ impl Upstream {
             "capabilities": {},
             "clientInfo": {"name": "kaproxy", "version": env!("CARGO_PKG_VERSION")},
         }});
-        let resp = self.request(None, &init).send().await.map_err(|e| {
-            RpcError::new(
-                -32603,
-                format!("mcp server `{}` unreachable: {e}", self.name),
-            )
-        })?;
+        let resp = self
+            .request(None, &init)
+            .send()
+            .await
+            .map_err(|e| send_error(&self.name, "unreachable", e))?;
         if !resp.status().is_success() {
             return Err(RpcError::new(
                 -32603,
@@ -419,23 +509,26 @@ impl Upstream {
         });
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         let _ = self.request(Some(&s), &note).send().await;
-        *self.session.write() = Some(s.clone());
+        *slot.session.write() = Some(s.clone());
         Ok(s)
     }
 
     /// Call `method` upstream and return its `result`.
-    pub async fn rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    async fn rpc(&self, app: &Arc<str>, method: &str, params: Value) -> Result<Value, RpcError> {
+        let slot = self.slot(app);
         for attempt in 0..2 {
-            let s = self.ensure_session().await?;
+            let s = self.session_in(&slot).await?;
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-            let resp =
-                self.request(Some(&s), &msg).send().await.map_err(|e| {
-                    RpcError::new(-32603, format!("mcp server `{}`: {e}", self.name))
-                })?;
+            let resp = self
+                .request(Some(&s), &msg)
+                .send()
+                .await
+                .map_err(|e| send_error(&self.name, "request", e))?;
             if resp.status() == StatusCode::NOT_FOUND && s.id.is_some() && attempt == 0 {
-                // Session expired upstream: start a new one and retry once.
-                *self.session.write() = None;
+                // Session expired upstream: start a new one and retry once. Only the session
+                // that failed is dropped; a concurrent call may already have replaced it.
+                slot.invalidate(&s);
                 continue;
             }
             if !resp.status().is_success() {
@@ -463,20 +556,43 @@ impl Upstream {
         ))
     }
 
-    /// The server's tools, prompts, resources or templates (all pages), cached for
-    /// `tools_ttl_ms`. Prompts and resources are not asked of a server that does not
-    /// advertise the capability.
-    async fn list(&self, k: List) -> Result<Arc<Vec<Value>>, RpcError> {
-        let cache = &self.lists[k as usize];
-        if let Some((at, t)) = cache.lock().as_ref()
-            && at.elapsed() < self.list_ttl
-        {
-            return Ok(t.clone());
+    /// The cached list if it is younger than `tools_ttl_ms`.
+    fn fresh(&self, k: List) -> Option<Arc<Listed>> {
+        self.lists[k as usize]
+            .lock()
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < self.list_ttl)
+            .map(|(_, l)| l.clone())
+    }
+
+    /// Whether `name` is in the last tool or prompt list fetched (fresh or not).
+    fn known(&self, k: List, name: &str) -> bool {
+        self.lists[k as usize]
+            .lock()
+            .as_ref()
+            .is_some_and(|(_, l)| l.names.contains(name))
+    }
+
+    /// The server's tools, prompts, resources or templates (all pages, at most
+    /// [`MAX_LIST_ITEMS`]), cached for `tools_ttl_ms`. Refreshes are single-flight: callers
+    /// that find the cache cold wait for the one refresh in progress. Prompts and resources
+    /// are not asked of a server that does not advertise the capability.
+    async fn list(&self, app: &Arc<str>, k: List) -> Result<Arc<Listed>, RpcError> {
+        if let Some(l) = self.fresh(k) {
+            return Ok(l);
         }
+        let _g = self.refresh[k as usize].lock().await;
+        if let Some(l) = self.fresh(k) {
+            return Ok(l);
+        }
+        let cache = &self.lists[k as usize];
         if let Some(cap) = k.capability()
-            && self.ensure_session().await?.caps.get(cap).is_none()
+            && self.ensure_session(app).await?.caps.get(cap).is_none()
         {
-            let none = Arc::new(Vec::new());
+            let none = Arc::new(Listed {
+                items: Vec::new(),
+                names: HashSet::new(),
+            });
             *cache.lock() = Some((Instant::now(), none.clone()));
             return Ok(none);
         }
@@ -487,16 +603,28 @@ impl Upstream {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
             };
-            let r = self.rpc(k.method(), params).await?;
-            if let Some(t) = r[k.key()].as_array() {
-                all.extend(t.iter().cloned());
+            let mut r = self.rpc(app, k.method(), params).await?;
+            if let Some(Value::Array(t)) = r.get_mut(k.key()) {
+                let room = MAX_LIST_ITEMS - all.len();
+                if t.len() > room {
+                    tracing::warn!(server = %self.name, method = k.method(), max = MAX_LIST_ITEMS,
+                        "mcp list truncated");
+                }
+                all.extend(t.drain(..).take(room));
             }
             cursor = r["nextCursor"].as_str().map(str::to_string);
-            if cursor.is_none() {
+            if cursor.is_none() || all.len() >= MAX_LIST_ITEMS {
                 break;
             }
         }
-        let all = Arc::new(all);
+        let names = match k {
+            List::Tools | List::Prompts => all
+                .iter()
+                .filter_map(|it| it[k.field()].as_str().map(str::to_string))
+                .collect(),
+            List::Resources | List::Templates => HashSet::new(),
+        };
+        let all = Arc::new(Listed { items: all, names });
         *cache.lock() = Some((Instant::now(), all.clone()));
         Ok(all)
     }
@@ -506,6 +634,8 @@ impl Upstream {
 pub struct McpHub {
     pub servers: BTreeMap<String, Arc<Upstream>>,
     pub apps: HashMap<Arc<str>, AppAccess>,
+    /// `defaults.mcp_max_batch`.
+    pub max_batch: usize,
 }
 
 impl McpHub {
@@ -525,7 +655,11 @@ impl McpHub {
                 }
             }
         }
-        Ok(Self { servers, apps })
+        Ok(Self {
+            servers,
+            apps,
+            max_batch: cfg.defaults.mcp_max_batch,
+        })
     }
 }
 
@@ -593,8 +727,24 @@ pub async fn handle(
     };
     let out = match msg {
         Value::Array(msgs) => {
-            let rs = futures::future::join_all(msgs.iter().map(|m| ctx.message(m))).await;
-            let rs: Vec<Value> = rs.into_iter().flatten().collect();
+            if msgs.is_empty() || msgs.len() > rt.mcp.max_batch {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600,
+                        "message": format!("batch must hold 1 to {} messages", rt.mcp.max_batch)}})
+                    .to_string(),
+                )
+                    .into_response();
+            }
+            // Bounded concurrency, responses in request order.
+            // (Collected first: a lazy `map` here trips a higher-ranked lifetime error.)
+            let calls: Vec<_> = msgs.iter().map(|m| ctx.message(m)).collect();
+            let rs: Vec<Value> = futures::stream::iter(calls)
+                .buffered(BATCH_CONCURRENCY)
+                .filter_map(futures::future::ready)
+                .collect()
+                .await;
             (!rs.is_empty()).then_some(Value::Array(rs))
         }
         m => ctx.message(&m).await,
@@ -702,9 +852,33 @@ impl Ctx<'_> {
         })
     }
 
+    /// One unit from the app's `calls_per_min` bucket, if it has one.
+    fn admit(&self) -> Result<Option<Admission>, RpcError> {
+        let Some(l) = &self.access.limiter else {
+            return Ok(None);
+        };
+        match ratelimit::try_admit(std::slice::from_ref(l), Cost::default()) {
+            Ok(a) => Ok(Some(a)),
+            Err(Rejection::Rate(w)) | Err(Rejection::Budget(w)) => {
+                let mut e = RpcError::new(
+                    -32002,
+                    format!(
+                        "MCP call rate limit for `{}` reached",
+                        self.principal.app_key
+                    ),
+                );
+                e.data = Some(json!({"retry_after_ms": w.as_millis() as u64}));
+                Err(e)
+            }
+            Err(Rejection::Concurrency) => {
+                Err(RpcError::new(-32002, "too many concurrent MCP calls"))
+            }
+        }
+    }
+
     async fn dispatch(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
-            "initialize" => Ok(self.initialize(&params).await),
+            "initialize" => self.initialize(&params).await,
             "ping" => Ok(json!({})),
             "tools/list" => self.list(List::Tools).await,
             "tools/call" => self.call(params).await,
@@ -724,15 +898,20 @@ impl Ctx<'_> {
 
     /// Advertises `prompts` and `resources` only when an allowed server offers them (or
     /// could not be asked in time) and the app's policy does not deny them all.
-    async fn initialize(&self, params: &Value) -> Value {
+    /// Counts against `calls_per_min` when it has to open an upstream session.
+    async fn initialize(&self, params: &Value) -> Result<Value, RpcError> {
         let asked = params["protocolVersion"].as_str().unwrap_or(PROTOCOLS[0]);
         let v = PROTOCOLS
             .iter()
             .find(|p| **p == asked)
             .unwrap_or(&PROTOCOLS[0]);
+        let app = &self.principal.app_key;
         let servers: Vec<_> = self.servers().cloned().collect();
+        if servers.iter().any(|u| !u.has_session(app)) {
+            self.admit()?;
+        }
         let sessions = futures::future::join_all(servers.iter().map(|u| async move {
-            tokio::time::timeout(INIT_WAIT, u.ensure_session())
+            tokio::time::timeout(INIT_WAIT, u.ensure_session(app))
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -750,16 +929,22 @@ impl Ctx<'_> {
         if offered("resources") && !self.access.resources.denies_all() {
             caps["resources"] = json!({"subscribe": false, "listChanged": false});
         }
-        json!({
+        Ok(json!({
             "protocolVersion": v,
             "capabilities": caps,
             "serverInfo": {"name": "kaproxy", "version": env!("CARGO_PKG_VERSION")},
-        })
+        }))
     }
 
+    /// Counts against `calls_per_min` when a server's cached list has expired, so only
+    /// requests that cause upstream work are charged.
     async fn list(&self, k: List) -> Result<Value, RpcError> {
+        let app = &self.principal.app_key;
         let servers: Vec<_> = self.servers().cloned().collect();
-        let lists = futures::future::join_all(servers.iter().map(|u| u.list(k))).await;
+        if servers.iter().any(|u| u.fresh(k).is_none()) {
+            self.admit()?;
+        }
+        let lists = futures::future::join_all(servers.iter().map(|u| u.list(app, k))).await;
         let globs = match k {
             List::Tools => &self.access.tools,
             List::Prompts => &self.access.prompts,
@@ -770,7 +955,7 @@ impl Ctx<'_> {
         for (u, r) in servers.iter().zip(lists) {
             match r {
                 Ok(items) => {
-                    for it in items.iter() {
+                    for it in items.items.iter() {
                         let Some(id) = it[field].as_str() else {
                             continue;
                         };
@@ -787,7 +972,7 @@ impl Ctx<'_> {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(server = %u.name, method = k.method(), error = %e.message, "mcp list failed; skipping server");
+                    tracing::warn!(server = %u.name, method = k.method(), error = ?e.message, "mcp list failed; skipping server");
                 }
             }
         }
@@ -867,12 +1052,15 @@ impl Ctx<'_> {
         Ok(r)
     }
 
-    /// Metrics and the audit log line for one forwarded call. Records no arguments.
+    /// Metrics and the audit log line for one forwarded call. Records no arguments. Metric
+    /// labels are `server` and `label`, which are names the gateway knows (or [`UNKNOWN`]);
+    /// the log line has the client's `item` in Debug form, so it cannot forge log lines.
     fn record(
         &self,
         op: Op,
         server: &str,
         item: &str,
+        label: &str,
         outcome: &'static str,
         dur: Option<Duration>,
     ) {
@@ -881,16 +1069,16 @@ impl Ctx<'_> {
         match op {
             Op::Tool => {
                 counter!("kaproxy_mcp_calls_total", "tenant" => p.tenant.to_string(), "app" => p.app.to_string(),
-                    "server" => server.to_string(), "tool" => item.to_string(), "outcome" => outcome)
+                    "server" => server.to_string(), "tool" => label.to_string(), "outcome" => outcome)
                 .increment(1);
-                tracing::info!(tenant = %p.tenant, app = %p.app, key = %p.key_id, server, tool = item, outcome,
+                tracing::info!(tenant = %p.tenant, app = %p.app, key = %p.key_id, server, tool = ?item, outcome,
                     duration_ms = ms, "mcp tool call");
             }
             Op::Prompt => {
                 counter!("kaproxy_mcp_prompt_gets_total", "tenant" => p.tenant.to_string(), "app" => p.app.to_string(),
-                    "server" => server.to_string(), "prompt" => item.to_string(), "outcome" => outcome)
+                    "server" => server.to_string(), "prompt" => label.to_string(), "outcome" => outcome)
                 .increment(1);
-                tracing::info!(tenant = %p.tenant, app = %p.app, key = %p.key_id, server, prompt = item, outcome,
+                tracing::info!(tenant = %p.tenant, app = %p.app, key = %p.key_id, server, prompt = ?item, outcome,
                     duration_ms = ms, "mcp prompt get");
             }
             Op::Resource => {
@@ -898,7 +1086,7 @@ impl Ctx<'_> {
                 counter!("kaproxy_mcp_resource_reads_total", "tenant" => p.tenant.to_string(), "app" => p.app.to_string(),
                     "server" => server.to_string(), "outcome" => outcome)
                 .increment(1);
-                tracing::info!(tenant = %p.tenant, app = %p.app, key = %p.key_id, server, uri = item, outcome,
+                tracing::info!(tenant = %p.tenant, app = %p.app, key = %p.key_id, server, uri = ?item, outcome,
                     duration_ms = ms, "mcp resource read");
             }
         }
@@ -922,34 +1110,29 @@ impl Ctx<'_> {
             .get(server)
             .filter(|_| self.access.server_allowed(server))
         else {
-            self.record(op, server, item, "not_found", None);
+            self.record(op, UNKNOWN, shown, UNKNOWN, "not_found", None);
             return Err(RpcError::new(-32602, format!("unknown {noun} `{shown}`")));
         };
+        let server = up.name.as_str();
+        // A name is a label value only if the server listed it.
+        let label = match op {
+            Op::Tool if up.known(List::Tools, item) => item,
+            Op::Prompt if up.known(List::Prompts, item) => item,
+            _ => UNKNOWN,
+        };
         if !self.globs(op).allows_in(server, item) {
-            self.record(op, server, item, "denied", None);
+            self.record(op, server, item, label, "denied", None);
             return Err(RpcError::new(
                 -32001,
                 format!("{noun} `{shown}` is not allowed for app `{}`", p.app_key),
             ));
         }
-        let _admission = match &self.access.limiter {
-            Some(l) => match ratelimit::try_admit(std::slice::from_ref(l), Cost::default()) {
-                Ok(a) => Some(a),
-                Err(Rejection::Rate(w)) | Err(Rejection::Budget(w)) => {
-                    self.record(op, server, item, "rate_limited", None);
-                    let mut e = RpcError::new(
-                        -32002,
-                        format!("MCP call rate limit for `{}` reached", p.app_key),
-                    );
-                    e.data = Some(json!({"retry_after_ms": w.as_millis() as u64}));
-                    return Err(e);
-                }
-                Err(Rejection::Concurrency) => {
-                    self.record(op, server, item, "rate_limited", None);
-                    return Err(RpcError::new(-32002, "too many concurrent MCP calls"));
-                }
-            },
-            None => None,
+        let _admission = match self.admit() {
+            Ok(a) => a,
+            Err(e) => {
+                self.record(op, server, item, label, "rate_limited", None);
+                return Err(e);
+            }
         };
         let method = op.method();
         let span = match op {
@@ -957,7 +1140,7 @@ impl Ctx<'_> {
                 let full = format!("{server}{SEP}{item}");
                 tracing::info_span!(
                     "execute_tool",
-                    otel.name = format!("execute_tool {full}"),
+                    otel.name = format!("execute_tool {server}{SEP}{label}"),
                     otel.kind = "client",
                     gen_ai.operation.name = "execute_tool",
                     gen_ai.tool.name = full.as_str(),
@@ -971,7 +1154,7 @@ impl Ctx<'_> {
                 let full = format!("{server}{SEP}{item}");
                 tracing::info_span!(
                     "mcp",
-                    otel.name = format!("{method} {full}"),
+                    otel.name = format!("{method} {server}{SEP}{label}"),
                     otel.kind = "client",
                     mcp.method.name = method,
                     gen_ai.prompt.name = full.as_str(),
@@ -992,7 +1175,7 @@ impl Ctx<'_> {
             ),
         };
         let t0 = Instant::now();
-        let r = up.rpc(method, params).instrument(span).await;
+        let r = up.rpc(&p.app_key, method, params).instrument(span).await;
         let dur = t0.elapsed();
         histogram!("kaproxy_mcp_call_duration_seconds", "server" => server.to_string(), "method" => method)
             .record(dur.as_secs_f64());
@@ -1001,14 +1184,38 @@ impl Ctx<'_> {
             Ok(_) => "ok",
             Err(_) => "upstream_error",
         };
-        self.record(op, server, item, outcome, Some(dur));
+        self.record(op, server, item, label, outcome, Some(dur));
         r
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Globs, glob, ns_uri, split_uri};
+    use std::sync::Arc;
+
+    use super::{Globs, Session, SessionSlot, glob, ns_uri, split_uri};
+
+    fn session(id: &str) -> Arc<Session> {
+        Arc::new(Session {
+            id: Some(id.into()),
+            version: "v".into(),
+            caps: serde_json::Value::Null,
+        })
+    }
+
+    #[test]
+    fn a_stale_failure_does_not_drop_a_newer_session() {
+        let slot = SessionSlot::default();
+        let old = session("old");
+        *slot.session.write() = Some(old.clone());
+        // Another call already re-initialized after the same 404.
+        let new = session("new");
+        *slot.session.write() = Some(new.clone());
+        slot.invalidate(&old);
+        assert!(Arc::ptr_eq(&slot.current().unwrap(), &new));
+        slot.invalidate(&new);
+        assert!(slot.current().is_none());
+    }
 
     #[test]
     fn globs() {
