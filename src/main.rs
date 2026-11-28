@@ -74,6 +74,9 @@ async fn serve(path: PathBuf) -> Result<()> {
     if let Some(c) = &cfg.cluster {
         kaproxy::cluster::Cluster::new(c)?.spawn(state.clone());
     }
+    if let Some(r) = &cfg.cache.semantic.redis {
+        kaproxy::semantic::Share::new(r, cfg.cluster.as_ref())?.spawn(&state.semantic);
+    }
     spawn_reload(state.clone());
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

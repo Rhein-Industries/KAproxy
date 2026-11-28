@@ -85,6 +85,8 @@ pub struct CacheStore {
     pub max_bytes: u64,
     /// Responses larger than this are not cached.
     pub max_entry_bytes: u64,
+    /// Vector index for models with `cache.semantic` set.
+    pub semantic: SemanticStore,
 }
 
 impl Default for CacheStore {
@@ -92,7 +94,65 @@ impl Default for CacheStore {
         Self {
             max_bytes: 256 << 20,
             max_entry_bytes: 4 << 20,
+            semantic: SemanticStore::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SemanticStore {
+    /// Total bytes of embedding vectors kept in the in-process index (oldest evicted first).
+    pub max_bytes: u64,
+    /// Share semantic entries between gateway instances through Redis. Lookups stay
+    /// in-process; Redis carries new entries to every instance and holds the bodies.
+    pub redis: Option<SemanticRedis>,
+}
+
+impl Default for SemanticStore {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 << 20,
+            redis: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticRedis {
+    /// Defaults to `cluster.redis_url` / `cluster.redis_url_env`.
+    pub redis_url: Option<String>,
+    pub redis_url_env: Option<String>,
+    /// Defaults to `cluster.prefix`, else `kaproxy`.
+    pub prefix: Option<String>,
+    /// Entries kept in the shared log that new instances replay on startup.
+    #[serde(default = "default_log_len")]
+    pub max_log_entries: u64,
+}
+
+fn default_log_len() -> u64 {
+    100_000
+}
+
+impl SemanticRedis {
+    pub fn url(&self, cluster: Option<&ClusterConfig>) -> Result<String> {
+        match (&self.redis_url, &self.redis_url_env, cluster) {
+            (Some(u), _, _) => Ok(u.clone()),
+            (None, Some(e), _) => std::env::var(e)
+                .with_context(|| format!("cache.semantic.redis: env var {e} is not set")),
+            (None, None, Some(c)) => c.url(),
+            (None, None, None) => {
+                bail!("cache.semantic.redis needs redis_url, redis_url_env or a cluster block")
+            }
+        }
+    }
+
+    pub fn prefix(&self, cluster: Option<&ClusterConfig>) -> String {
+        self.prefix
+            .clone()
+            .or_else(|| cluster.map(|c| c.prefix.clone()))
+            .unwrap_or_else(default_prefix)
     }
 }
 
@@ -109,6 +169,50 @@ pub struct ModelCache {
     /// Also cache streamed responses and replay them as a stream. Default true.
     #[serde(default = "yes")]
     pub streams: bool,
+    /// Also answer requests whose prompt means the same as a cached one (opt-in).
+    pub semantic: Option<SemanticCache>,
+}
+
+/// Semantic lookup for one alias: on an exact miss, embed the prompt and serve the closest
+/// cached response if its cosine similarity is at least `threshold`. Everything except the
+/// embedded text (system prompt, earlier turns, tools, sampling parameters, `stream`) must
+/// still match exactly.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticCache {
+    /// Model alias that serves `/v1/embeddings` (an OpenAI or Azure OpenAI target).
+    pub embedding_model: String,
+    /// Minimum cosine similarity for a hit, 0 to 1. Default 0.95.
+    #[serde(default = "default_threshold")]
+    pub threshold: f32,
+    /// What to embed: `last_user` (default; earlier turns must match exactly) or
+    /// `messages` (the whole conversation text).
+    #[serde(default)]
+    pub embed: EmbedInput,
+    /// Give up on the embedding call after this long and treat the request as a miss.
+    #[serde(default = "default_embed_timeout")]
+    pub timeout_ms: u64,
+    /// Prompts with more text than this skip the semantic lookup.
+    #[serde(default = "default_embed_bytes")]
+    pub max_input_bytes: usize,
+}
+
+fn default_threshold() -> f32 {
+    0.95
+}
+fn default_embed_timeout() -> u64 {
+    500
+}
+fn default_embed_bytes() -> usize {
+    16 << 10
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbedInput {
+    #[default]
+    LastUser,
+    Messages,
 }
 
 fn yes() -> bool {
@@ -666,6 +770,17 @@ impl Config {
                 && c.ttl.is_zero()
             {
                 bail!("model `{alias}`: cache ttl must be > 0");
+            }
+            if let Some(sc) = m.cache.as_ref().and_then(|c| c.semantic.as_ref()) {
+                if sc.embedding_model == *alias || !self.models.contains_key(&sc.embedding_model) {
+                    bail!(
+                        "model `{alias}`: cache.semantic.embedding_model `{}` is unknown or self",
+                        sc.embedding_model
+                    );
+                }
+                if !(sc.threshold > 0.0 && sc.threshold <= 1.0) {
+                    bail!("model `{alias}`: cache.semantic.threshold must be in (0, 1]");
+                }
             }
             if let Some(d) = &m.degrade_to
                 && (d == alias || !self.models.contains_key(d))
