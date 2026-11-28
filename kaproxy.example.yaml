@@ -37,6 +37,7 @@ models:
     hedge_after_ms: 1500        # interactive only: race a second target if the first is slow
     degrade_to: chat-cheap      # when over dollar budget or saturated
     degrade_on: [budget, saturated]
+    cache: { ttl: 10m, scope: tenant }  # exact-match responses; clients opt out with x-kaproxy-cache: bypass
     targets:
       - { provider: anthropic, model: claude-sonnet-5-5, weight: 3, price: { input_per_mtok: 3, output_per_mtok: 15 } }
       - { provider: openai, model: gpt-5.5-mini, tier: 1, price: { input_per_mtok: 0.25, output_per_mtok: 2 } }   # fallback tier
@@ -97,3 +98,12 @@ admin:
 #   cert: /etc/kaproxy/tls.crt
 #   key: /etc/kaproxy/tls.key
 #   client_ca: /etc/kaproxy/clients-ca.pem   # enables mTLS identities
+
+cache:
+  max_bytes: 268435456          # 256 MiB of cached bodies, LRU-evicted
+  max_entry_bytes: 4194304
+
+telemetry:                      # OTLP/HTTP traces; omit to disable (OTEL_EXPORTER_OTLP_ENDPOINT also enables it)
+  otlp_endpoint: http://otel-collector:4318
+  service_name: kaproxy
+  sample_ratio: 0.1
