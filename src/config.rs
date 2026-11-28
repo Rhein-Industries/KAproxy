@@ -210,6 +210,15 @@ pub struct ProviderConfig {
     pub aws_access_key_id_env: Option<String>,
     pub aws_secret_access_key_env: Option<String>,
     pub aws_session_token_env: Option<String>,
+    /// Vertex AI: GCP project (default: the credentials file's `project_id`, then
+    /// GOOGLE_CLOUD_PROJECT).
+    pub project: Option<String>,
+    /// Vertex AI location such as `us-central1`, `europe-west1` or `global` (default:
+    /// GOOGLE_CLOUD_LOCATION, then `global`).
+    pub location: Option<String>,
+    /// Vertex AI: service-account key or gcloud ADC file. Default: Application Default
+    /// Credentials (GOOGLE_APPLICATION_CREDENTIALS, gcloud ADC, then the metadata server).
+    pub credentials_file: Option<String>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
     #[serde(default)]
@@ -228,6 +237,10 @@ pub enum ProviderKind {
     AzureOpenai,
     /// Anthropic models on AWS Bedrock (InvokeModel), signed with SigV4.
     Bedrock,
+    /// Gemini models on Google Vertex AI (`generateContent`), OAuth via GCP credentials.
+    Vertex,
+    /// Anthropic models on Google Vertex AI (`rawPredict`), OAuth via GCP credentials.
+    VertexAnthropic,
 }
 
 impl ProviderKind {
@@ -239,13 +252,16 @@ impl ProviderKind {
             ProviderKind::Gemini => "gcp.gemini",
             ProviderKind::AzureOpenai => "azure.ai.openai",
             ProviderKind::Bedrock => "aws.bedrock",
+            ProviderKind::Vertex | ProviderKind::VertexAnthropic => "gcp.vertex_ai",
         }
     }
     pub fn family(self) -> Family {
         match self {
             ProviderKind::Openai | ProviderKind::AzureOpenai => Family::Openai,
-            ProviderKind::Anthropic | ProviderKind::Bedrock => Family::Anthropic,
-            ProviderKind::Gemini => Family::Gemini,
+            ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::VertexAnthropic => {
+                Family::Anthropic
+            }
+            ProviderKind::Gemini | ProviderKind::Vertex => Family::Gemini,
         }
     }
 }

@@ -62,6 +62,8 @@ pub struct Provider {
     pub timeouts: Timeouts,
     pub api_version: String,
     pub aws: Option<AwsCreds>,
+    /// Vertex AI OAuth token source (absent in express mode, which uses `api_key`).
+    pub gcp: Option<Arc<crate::gcp::GcpAuth>>,
     /// Pooled HTTP client (HTTP/1.1 + HTTP/2 via ALPN) with this provider's connect timeout.
     pub client: reqwest::Client,
 }
@@ -78,6 +80,7 @@ impl Provider {
             timeouts: Timeouts::default(),
             api_version: "2024-10-21".into(),
             aws: None,
+            gcp: None,
             client: reqwest::Client::new(),
         }
     }
@@ -86,7 +89,10 @@ impl Provider {
     pub fn supports(&self, op: Op) -> bool {
         match op {
             Op::Chat => true,
-            Op::Path(_) => !matches!(self.kind, ProviderKind::Bedrock | ProviderKind::Gemini),
+            Op::Path(_) => matches!(
+                self.kind,
+                ProviderKind::Openai | ProviderKind::Anthropic | ProviderKind::AzureOpenai
+            ),
         }
     }
 
@@ -133,6 +139,23 @@ impl Provider {
                     "invoke"
                 };
                 format!("{base}/model/{}/{method}", crate::aws::uri_encode(model))
+            }
+            // For Vertex, `base_url` already holds `.../publishers/{publisher}/models`.
+            (ProviderKind::Vertex, _) => {
+                let method = if stream {
+                    "streamGenerateContent?alt=sse"
+                } else {
+                    "generateContent"
+                };
+                format!("{base}/{model}:{method}")
+            }
+            (ProviderKind::VertexAnthropic, _) => {
+                let method = if stream {
+                    "streamRawPredict"
+                } else {
+                    "rawPredict"
+                };
+                format!("{base}/{model}:{method}")
             }
         }
     }

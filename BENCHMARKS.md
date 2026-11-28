@@ -16,8 +16,11 @@ cargo test --release --test overhead -- --ignored --nocapture
 | Response cache + OpenTelemetry spans (cache off for the alias, no exporter) | 0.17 ms | 0.27 ms |
 | Cluster mode, Redis sync every 20 ms (A/B against the previous build in the same session: 0.20 / 0.33 ms) | 0.20 ms | 0.31 ms |
 | MCP gateway (LLM path; A/B against the cluster build: 0.18 / 0.26 ms) | 0.18 ms | 0.30 ms |
+| Vertex AI provider (A/B against the MCP build in the same session, 3 runs each: base 0.11–0.12 / 0.17–0.22 ms, new 0.10–0.12 / 0.20–0.23 ms) | 0.11 ms | 0.22 ms |
 
 Target: under 1 ms added at P99.
+
+The Vertex path itself (Gemini client, service-account OAuth with a cached token, against a mock Vertex endpoint) adds 0.11 to 0.12 ms P50 and 0.20 to 0.23 ms P99 (`cargo test --release --test vertex -- --ignored --nocapture`). The token is one atomic load on the request path; refreshes run in the background.
 
 An MCP tool call through `/mcp/{server}` adds 0.15 to 0.18 ms P50 and about 0.33 ms P99 over calling the mock MCP server directly (`cargo test --release --test mcp -- --ignored --nocapture`).
 
