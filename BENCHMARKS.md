@@ -35,3 +35,20 @@ The index scan is exact (no approximate search) over int8 vectors, with AVX2 whe
 | 1,000 x 1536 | 0.07 ms |
 | 10,000 x 1536 | 0.87 ms |
 | 10,000 x 384 | 0.24 ms |
+
+## Realtime (WebSocket) relay
+
+OpenAI Realtime protocol through `GET /v1/realtime` against an in-process mock upstream that echoes every frame, release build, 4 worker threads shared by client, gateway and mock:
+
+```sh
+cargo test --release --test realtime -- --ignored --nocapture
+```
+
+| Measurement | Direct | Through the gateway | Added |
+|---|---|---|---|
+| Session setup P50 / P99 (TCP + upgrade + first event; the gateway also authenticates, admits and opens the upstream socket) | 0.17 / 0.32 ms | 0.38 / 0.62 ms | 0.21 / 0.30 ms |
+| Small event round trip P50 / P99 | 0.044 / 0.086 ms | 0.066 / 0.123 ms | 0.022 / 0.038 ms |
+| 6.4 KB audio append round trip P50 / P99 | 0.048 / 0.087 ms | 0.078 / 0.131 ms | 0.029 / 0.044 ms |
+| 200 concurrent sessions, 6.4 KB frames | 172k frames/s | 81k frames/s (518 MB/s) | |
+
+Each frame through the gateway crosses two sockets instead of one, so on a shared 4-thread host the throughput roughly halves; per-frame added latency stays around 0.03 ms. Usage metering only looks at the first 256 bytes (OpenAI) or last 2 KB (Gemini) of a frame, so audio frames are never parsed.

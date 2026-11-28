@@ -36,6 +36,35 @@ pub struct Config {
     /// Upstream MCP servers, aggregated behind `POST /mcp`.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// Realtime (WebSocket) sessions: OpenAI Realtime and Gemini Live.
+    #[serde(default)]
+    pub realtime: RealtimeConfig,
+}
+
+/// Limits for realtime WebSocket sessions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RealtimeConfig {
+    /// Hard cap on one session's length.
+    pub max_session_secs: u64,
+    /// Close a session after this long without a message in either direction (0 = never).
+    pub idle_timeout_secs: u64,
+    /// Tokens reserved against the token and dollar buckets when a session opens. Actual
+    /// usage replaces the reservation once it is larger, and when the session ends.
+    pub estimate_tokens: u64,
+    /// How long a Gemini Live client may take to send its `setup` message.
+    pub setup_timeout_ms: u64,
+}
+
+impl Default for RealtimeConfig {
+    fn default() -> Self {
+        Self {
+            max_session_secs: 3600,
+            idle_timeout_secs: 600,
+            estimate_tokens: 8192,
+            setup_timeout_ms: 10_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -669,6 +698,10 @@ pub struct Price {
     pub output_per_mtok: f64,
     /// Defaults to 10% of the input price.
     pub cached_input_per_mtok: Option<f64>,
+    /// Audio input tokens (realtime sessions). Defaults to the input price.
+    pub audio_input_per_mtok: Option<f64>,
+    /// Audio output tokens (realtime sessions). Defaults to the output price.
+    pub audio_output_per_mtok: Option<f64>,
 }
 
 impl Price {
@@ -882,6 +915,8 @@ mod tests {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
             cached_input_per_mtok: None,
+            audio_input_per_mtok: None,
+            audio_output_per_mtok: None,
         };
         let c = p.cost(1_000_000, 500_000, 100_000);
         assert!((c - (1.5 + 0.15 + 1.5)).abs() < 1e-9);

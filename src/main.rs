@@ -89,6 +89,11 @@ async fn serve(path: PathBuf) -> Result<()> {
         }
         None => {
             tracing::info!(%listen, "kaproxy listening");
+            // Small realtime frames and SSE chunks must not wait on Nagle's algorithm.
+            use axum::serve::ListenerExt;
+            let listener = listener.tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
             axum::serve(listener, router(state))
                 .with_graceful_shutdown(shutdown())
                 .await?;

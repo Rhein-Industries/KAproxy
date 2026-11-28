@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod policy;
 pub mod qos;
 pub mod ratelimit;
+pub mod realtime;
 pub mod runtime;
 pub mod semantic;
 pub mod server;
