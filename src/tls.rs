@@ -61,22 +61,23 @@ pub fn server_config(cfg: &TlsConfig) -> Result<Arc<ServerConfig>> {
 pub fn peer_identity(certs: &[CertificateDer<'_>]) -> PeerIdentity {
     let mut ids = Vec::new();
     if let Some(leaf) = certs.first()
-        && let Ok((_, cert)) = x509_parser::parse_x509_certificate(leaf) {
-            if let Ok(Some(san)) = cert.subject_alternative_name() {
-                for n in &san.value.general_names {
-                    match n {
-                        x509_parser::extensions::GeneralName::URI(u) => ids.push(u.to_string()),
-                        x509_parser::extensions::GeneralName::DNSName(d) => ids.push(d.to_string()),
-                        _ => {}
-                    }
-                }
-            }
-            for cn in cert.subject().iter_common_name() {
-                if let Ok(s) = cn.as_str() {
-                    ids.push(format!("CN={s}"));
+        && let Ok((_, cert)) = x509_parser::parse_x509_certificate(leaf)
+    {
+        if let Ok(Some(san)) = cert.subject_alternative_name() {
+            for n in &san.value.general_names {
+                match n {
+                    x509_parser::extensions::GeneralName::URI(u) => ids.push(u.to_string()),
+                    x509_parser::extensions::GeneralName::DNSName(d) => ids.push(d.to_string()),
+                    _ => {}
                 }
             }
         }
+        for cn in cert.subject().iter_common_name() {
+            if let Ok(s) = cn.as_str() {
+                ids.push(format!("CN={s}"));
+            }
+        }
+    }
     PeerIdentity { ids }
 }
 

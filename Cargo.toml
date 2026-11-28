@@ -14,9 +14,11 @@ base64 = "0.22"
 bytes = "1"
 cel-interpreter = "0.9"
 clap = { version = "4", features = ["derive", "env"] }
+crc32fast = "1.5.6"
 dashmap = "6.2.1"
 futures = "0.3"
 hex = "0.4"
+hmac = "0.12"
 humantime = "2.4.0"
 hyper = "1"
 hyper-util = { version = "0.1.21", features = ["server", "tokio", "http1", "http2", "server-auto"] }

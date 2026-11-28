@@ -5,7 +5,7 @@ A QoS-first AI API gateway in Rust. One static binary that sits between your app
 - **App auth**: tenant → app → credential. Credentials can be virtual keys (stored as SHA-256 hashes, with optional expiry and per-key model scope), OIDC/JWT tokens (HS256 or JWKS with RS/ES/EdDSA), or mTLS client certificates (SPIFFE IDs, DNS SANs, CN). Per-app policies use declarative limits plus CEL rules, and limits can apply per end user. An admin API creates and revokes keys at runtime. Provider keys never reach apps.
 - **QoS**: priority classes (`interactive`, `standard`, `batch`, `background`) with weighted fair queuing between classes and deficit round-robin between apps inside a class. Token and request budgets per tenant and app, estimated up front and reconciled with real usage. Requests wait for capacity when their deadline allows instead of getting an instant 429.
 - **Load balancing**: latency-, load- and quota-aware routing (EWMA time-to-first-token, in-flight requests, error rate, remaining provider quota from rate-limit headers), circuit breakers, tiered fallback, and failover that is only ever done before the first byte reaches the client.
-- **Formats**: OpenAI Chat Completions and Anthropic Messages, streaming and non-streaming, in any combination. Same-family traffic is passed through; cross-family traffic is translated through a canonical IR (tools, tool results, images, system prompts, stop reasons, usage and cached tokens).
+- **Formats and providers**: OpenAI Chat Completions, Anthropic Messages and Gemini `generateContent`, streaming and non-streaming, in any combination. Upstreams can be OpenAI (and any compatible server), Anthropic, Google Gemini, Azure OpenAI and AWS Bedrock (SigV4 signing and the binary event stream are built in). Same-family traffic is passed through; cross-family traffic is translated through a canonical IR (tools, tool results, images, system prompts, stop reasons, usage and cached tokens). Embeddings, the Responses API, legacy completions and Anthropic token counting are passed through to same-family targets.
 
 - **Cost control**: per-target prices, rolling daily and monthly dollar budgets per tenant and app, and a degradation ladder that moves a request to a cheaper or less busy alias instead of rejecting it.
 - **Adaptive capacity**: AIMD concurrency limits per pool that back off on 429/529s and timeouts, and request hedging for the interactive class.
@@ -43,6 +43,9 @@ curl localhost:8080/v1/messages -H "x-api-key: $KAPROXY_KEY" -H "anthropic-versi
 |---|---|
 | `POST /v1/chat/completions` | OpenAI Chat Completions (stream and non-stream) |
 | `POST /v1/messages` | Anthropic Messages (stream and non-stream) |
+| `POST /v1beta/models/{alias}:generateContent`, `:streamGenerateContent` | Gemini API shape. The key may be sent as `x-goog-api-key`, a bearer token or `?key=` |
+| `POST /v1/embeddings`, `/v1/responses`, `/v1/completions` | OpenAI passthrough to OpenAI-family targets (OpenAI, Azure, compatible servers); usage is metered |
+| `POST /v1/messages/count_tokens` | Anthropic passthrough to Anthropic targets |
 | `GET /v1/models` | Aliases this key may use (Anthropic shape if `anthropic-version` is sent) |
 | `GET /metrics` | Prometheus metrics |
 | `GET /healthz` | Liveness |
@@ -89,7 +92,7 @@ Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy
 
 See [`kaproxy.example.yaml`](kaproxy.example.yaml). The main pieces are:
 
-- `providers`: `kind: openai | anthropic`, `base_url`, `api_key` or `api_key_env`, extra `headers`, and `timeouts` (`connect_ms`, `ttft_ms`, `idle_ms`, `request_ms`). Use `kind: openai` for any Chat Completions compatible server (vLLM, SGLang, Ollama's `/v1`, Groq, Mistral and so on).
+- `providers`: `kind: openai | anthropic | gemini | azure_openai | bedrock`, `base_url`, `api_key` or `api_key_env`, extra `headers`, and `timeouts` (`connect_ms`, `ttft_ms`, `idle_ms`, `request_ms`). Use `kind: openai` for any Chat Completions compatible server (vLLM, SGLang, Ollama's `/v1`, Groq, Mistral and so on). Azure needs `base_url` (the resource endpoint) and takes `api_version`; a target's `model` is the deployment name. Bedrock takes `region` and reads credentials from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` (override the variable names with `aws_*_env`); targets use Bedrock model ids such as `anthropic.claude-sonnet-4-5-v1:0`. Gemini defaults to `generativelanguage.googleapis.com`.
 - `models`: alias → `strategy`, optional `max_inflight` (enables QoS queuing for that pool), `max_attempts`, `degrade_to` + `degrade_on: [budget, saturated]`, `adaptive: { min, max }`, `hedge_after_ms`, and `targets` with `provider`, `model`, `weight`, `tier` and `price` (`input_per_mtok`, `output_per_mtok`, optional `cached_input_per_mtok`, in USD per million tokens).
 - `tenants[]` and `tenants[].apps[]`: `limits` (`tokens_per_min`, `requests_per_min`, `max_concurrency`, `usd_per_day`, `usd_per_month`). Apps also have `class`, `allow_models`, `end_user_limits`, `policy`, `auth` (`{type: jwt, issuer, audience, jwks_url | hs256_secret_env, user_claim}` or `{type: mtls, subjects}`) and `keys` (`sha256`, or `key` / `key_env` for development; optional `expires_at` and `allow_models`).
 - `admin`: `keys` and `key_store`.
@@ -109,7 +112,7 @@ These were picked so the work could start. Each is easy to revisit.
 | Question | Default in this build |
 |---|---|
 | Where does it run first? | Self-hosted single binary on a VM or laptop; the Dockerfile builds a distroless image that also runs on Kubernetes. No Helm chart yet. |
-| Providers on day one? | OpenAI Chat Completions (which also covers OpenAI-compatible servers such as vLLM and Ollama) and Anthropic Messages. Responses API, Gemini, Bedrock, Vertex and Azure come later. |
+| Providers on day one? | OpenAI (and compatible servers), Anthropic, Gemini, Azure OpenAI and Bedrock (Anthropic models). The Responses API and embeddings are passthrough only. Vertex comes later. |
 | Realtime voice in v1? | No, deferred to phase 3 as the roadmap suggests. |
 | Budgets for chargeback or external billing? | Internal chargeback: token and dollar budgets per tenant and app, with cost in metrics and logs. No invoicing. |
 | hyper + tower or Pingora? | hyper + tower, through axum on the server side and reqwest (hyper, rustls, HTTP/2) for upstreams. |
@@ -120,7 +123,7 @@ These were picked so the work could start. Each is easy to revisit.
 | Item | Status |
 |---|---|
 | Passthrough proxy, OpenAI + Anthropic, SSE streaming, virtual keys (phase 0) | Done |
-| Overhead under 1 ms P99 (phase 0 gate) | Met in-process: about 0.18 ms P50 and 0.28 ms P99 added (`cargo test --release --test overhead -- --ignored --nocapture`) |
+| Overhead under 1 ms P99 (phase 0 gate) | Met in-process: about 0.2 ms P50 and 0.3 ms P99 added (`cargo test --release --test overhead -- --ignored --nocapture`) |
 | IR + format adapters (phase 1) | Done for OpenAI Chat Completions ↔ Anthropic Messages |
 | Pools, latency-aware LB, safe failover (phase 1) | Done |
 | Token buckets (phase 1) | Done: hierarchical tenant → app, tokens + requests + concurrency |
@@ -128,7 +131,8 @@ These were picked so the work could start. Each is easy to revisit.
 | QoS classes, fair queues, deadlines (phase 2) | Done |
 | Dollar budgets, degradation ladder, adaptive (AIMD) limits, hedging (phase 2) | Done |
 | JWT/OIDC, mTLS (incl. SPIFFE IDs), CEL policies, key expiry and scopes, end-user limits, admin API (phase 2/3) | Done |
-| Redis-backed cluster, Bedrock/Vertex/Azure, MCP/A2A, realtime (phase 3) | Not built |
+| Gemini, Azure OpenAI, Bedrock providers; Gemini client API; embeddings/Responses/count_tokens passthrough (phase 3) | Done. Vertex AI (OAuth service accounts) is not built yet. |
+| Redis-backed cluster, MCP/A2A, realtime (phase 3) | Not built |
 
 Known limitations:
 
@@ -141,7 +145,7 @@ Known limitations:
 ## Development
 
 ```sh
-cargo test                 # unit tests + end-to-end tests against mock OpenAI/Anthropic upstreams
+cargo test                 # unit tests + end-to-end tests against mock OpenAI/Anthropic/Gemini/Azure/Bedrock upstreams
 cargo clippy --all-targets
 cargo test --release --test overhead -- --ignored --nocapture
 ```

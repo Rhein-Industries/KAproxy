@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod admin;
 pub mod auth;
+pub mod aws;
 pub mod config;
 pub mod ir;
 pub mod lb;

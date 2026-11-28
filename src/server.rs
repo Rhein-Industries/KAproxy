@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use axum::Extension;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use std::collections::HashMap;
+
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -22,9 +24,10 @@ use serde_json::{Value, json};
 
 use crate::adapters::{self, StreamDecoder, StreamEncoder};
 use crate::auth::{AuthError, JwksCache, KeyStore, PeerIdentity, Principal};
+use crate::config::ProviderKind;
 use crate::config::{Class, DegradeOn, Strategy};
 use crate::ir::{Family, Request, StreamEvent, Usage};
-use crate::lb::{self, InflightGuard, Target};
+use crate::lb::{self, InflightGuard, Op, Target};
 use crate::policy::RequestFacts;
 use crate::qos::Permit;
 use crate::ratelimit::{self, Admission, Cost, Rejection};
@@ -92,6 +95,23 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
+        .route(
+            "/v1/messages/count_tokens",
+            passthrough(Family::Anthropic, "/v1/messages/count_tokens"),
+        )
+        .route(
+            "/v1/embeddings",
+            passthrough(Family::Openai, "/v1/embeddings"),
+        )
+        .route(
+            "/v1/responses",
+            passthrough(Family::Openai, "/v1/responses"),
+        )
+        .route(
+            "/v1/completions",
+            passthrough(Family::Openai, "/v1/completions"),
+        )
+        .route("/v1beta/models/{*rest}", post(gemini))
         .route("/v1/models", get(models))
         .route("/healthz", get(|| async { "ok" }))
         .route("/metrics", get(metrics_handler))
@@ -108,7 +128,15 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(s, Family::Openai, peer.map(|p| p.0), headers, body).await
+    handle(
+        s,
+        Family::Openai,
+        Op::Chat,
+        peer.map(|p| p.0),
+        headers,
+        body,
+    )
+    .await
 }
 
 async fn messages(
@@ -117,7 +145,84 @@ async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(s, Family::Anthropic, peer.map(|p| p.0), headers, body).await
+    handle(
+        s,
+        Family::Anthropic,
+        Op::Chat,
+        peer.map(|p| p.0),
+        headers,
+        body,
+    )
+    .await
+}
+
+/// Same-family passthrough endpoints. Only targets speaking `family` are used.
+fn passthrough(family: Family, path: &'static str) -> axum::routing::MethodRouter<Arc<AppState>> {
+    post(
+        move |State(s): State<Arc<AppState>>, peer: Peer, headers: HeaderMap, body: Bytes| async move {
+            handle(s, family, Op::Path(path), peer.map(|p| p.0), headers, body).await
+        },
+    )
+}
+
+/// Gemini clients: `POST /v1beta/models/{model}:generateContent` or `:streamGenerateContent`.
+/// The model and stream flag come from the path; they are put into the body for the pipeline.
+async fn gemini(
+    State(s): State<Arc<AppState>>,
+    peer: Peer,
+    Path(rest): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    mut headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some((model, method)) = rest.rsplit_once(':') else {
+        return GwError::new(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "expected models/{model}:{method}",
+        )
+        .into_response(Family::Gemini);
+    };
+    let stream = match method {
+        "generateContent" => false,
+        "streamGenerateContent" => true,
+        other => {
+            return GwError::new(
+                StatusCode::NOT_FOUND,
+                "not_found_error",
+                format!("unsupported method `{other}`"),
+            )
+            .into_response(Family::Gemini);
+        }
+    };
+    if let Some(k) = q.get("key")
+        && let Ok(v) = HeaderValue::from_str(k)
+    {
+        headers.insert("x-goog-api-key", v);
+    }
+    let mut v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return GwError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("invalid JSON: {e}"),
+            )
+            .into_response(Family::Gemini);
+        }
+    };
+    v["model"] = json!(model);
+    v["stream"] = json!(stream);
+    let body = Bytes::from(serde_json::to_vec(&v).unwrap());
+    handle(
+        s,
+        Family::Gemini,
+        Op::Chat,
+        peer.map(|p| p.0),
+        headers,
+        body,
+    )
+    .await
 }
 
 async fn metrics_handler(State(s): State<Arc<AppState>>) -> Response {
@@ -224,11 +329,12 @@ fn kind_for_status(s: StatusCode) -> &'static str {
 async fn handle(
     s: Arc<AppState>,
     family: Family,
+    op: Op,
     peer: Option<PeerIdentity>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match pipeline(s, family, peer, headers, body).await {
+    match pipeline(s, family, op, peer, headers, body).await {
         Ok(r) => r,
         Err(e) => e.into_response(family),
     }
@@ -331,6 +437,7 @@ enum AttemptError {
 async fn pipeline(
     s: Arc<AppState>,
     family: Family,
+    op: Op,
     peer: Option<PeerIdentity>,
     headers: HeaderMap,
     body: Bytes,
@@ -418,8 +525,18 @@ async fn pipeline(
     let max_out = body_v
         .get("max_tokens")
         .or_else(|| body_v.get("max_completion_tokens"))
+        .or_else(|| body_v.get("max_output_tokens"))
+        .or_else(|| {
+            body_v
+                .get("generationConfig")
+                .and_then(|g| g.get("maxOutputTokens"))
+        })
         .and_then(Value::as_u64)
-        .unwrap_or(rt.defaults.estimate_max_tokens);
+        .unwrap_or(match op {
+            // Input-only endpoints produce no output tokens.
+            Op::Path("/v1/embeddings") | Op::Path("/v1/messages/count_tokens") => 0,
+            _ => rt.defaults.estimate_max_tokens,
+        });
     let est_in = body.len() as u64 / 4;
     let mut pool = pool;
     let mut alias = alias;
@@ -551,15 +668,31 @@ async fn pipeline(
         .unwrap_or(false);
     let ctx = BodyCtx {
         family,
+        op,
         body: &body_v,
         stream,
         client_include_usage,
         anthropic_max_tokens: rt.defaults.anthropic_max_tokens,
     };
     let mut ir: Option<Request> = None;
-    let mut tried = Vec::new();
+    // Targets that cannot serve this endpoint are excluded up front (passthrough endpoints
+    // need a same-family target; Bedrock and Gemini only serve chat).
+    let mut tried: Vec<usize> = (0..pool.targets.len())
+        .filter(|&i| {
+            let p = &pool.targets[i].provider;
+            !p.supports(op) || (matches!(op, Op::Path(_)) && p.family != family)
+        })
+        .collect();
+    let excluded = tried.len();
+    if excluded == pool.targets.len() {
+        return Err(GwError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("model `{alias}` has no target that supports this endpoint"),
+        ));
+    }
     let mut last_err = None;
-    let attempts = pool.max_attempts as usize;
+    let attempts = pool.max_attempts as usize + excluded;
     let hedge = pool.hedge_after.filter(|_| class == Class::Interactive);
 
     // 8. Route with failover. Retries happen only before the first byte reaches the client.
@@ -577,6 +710,7 @@ async fn pipeline(
             target.provider.family == family,
             stream,
             family,
+            op,
         );
 
         let (target, result) = match hedge {
@@ -591,7 +725,7 @@ async fn pipeline(
                             let t2 = pool.targets[i2].clone();
                             let b2 = ctx.build(&t2, &mut ir)?;
                             counter!("kaproxy_hedged_total", "model" => alias.clone()).increment(1);
-                            let second = attempt(&t2, &headers, b2, t2.provider.family == family, stream, family);
+                            let second = attempt(&t2, &headers, b2, t2.provider.family == family, stream, family, op);
                             tokio::pin!(second);
                             tokio::select! {
                                 r = &mut first => match r {
@@ -640,10 +774,11 @@ async fn pipeline(
                             .record(ttft.as_secs_f64());
                         let st = StreamState::new(
                             family,
-                            target.provider.family,
+                            &target.provider,
                             same,
                             &alias,
                             client_include_usage,
+                            op,
                         );
                         let idle = Duration::from_millis(target.provider.timeouts.idle_ms);
                         let body = stream_body(st, settle, target.clone(), first, rest, idle);
@@ -660,7 +795,10 @@ async fn pipeline(
                     "x-kaproxy-target",
                     HeaderValue::from_str(&target.id).unwrap_or(HeaderValue::from_static("?")),
                 );
-                h.insert("x-kaproxy-attempts", HeaderValue::from(tried.len()));
+                h.insert(
+                    "x-kaproxy-attempts",
+                    HeaderValue::from(tried.len() - excluded),
+                );
                 h.insert("x-kaproxy-class", HeaderValue::from_static(class.as_str()));
                 h.insert(
                     "x-kaproxy-queue-ms",
@@ -714,6 +852,7 @@ async fn pipeline(
 /// Everything needed to build an upstream body for any target.
 struct BodyCtx<'a> {
     family: Family,
+    op: Op,
     body: &'a Value,
     stream: bool,
     client_include_usage: bool,
@@ -725,7 +864,11 @@ impl BodyCtx<'_> {
         if target.provider.family == self.family {
             let mut b = self.body.clone();
             b["model"] = json!(target.model);
-            if self.stream && self.family == Family::Openai && !self.client_include_usage {
+            if self.stream
+                && self.op == Op::Chat
+                && self.family == Family::Openai
+                && !self.client_include_usage
+            {
                 // Ask for usage so admission can reconcile; the usage chunk is stripped on the way back.
                 b["stream_options"] = json!({"include_usage": true});
             }
@@ -781,28 +924,64 @@ fn upstream_error(
     e
 }
 
-async fn attempt(
-    target: &Arc<Target>,
+/// Build the HTTP request for one target: URL, provider auth, and per-provider body tweaks.
+fn upstream_request(
+    target: &Target,
     client_headers: &HeaderMap,
-    up_body: Value,
+    mut body: Value,
     same: bool,
     stream: bool,
-    client_family: Family,
-) -> Result<AttemptOk, AttemptError> {
+    op: Op,
+) -> Result<reqwest::RequestBuilder, GwError> {
     let p = &target.provider;
-    let tm = &p.timeouts;
-    let inflight = InflightGuard::new(target.clone(), 0);
+    let url = p.url(&target.model, stream, op);
+    let beta = same
+        .then(|| header_str(client_headers, "anthropic-beta"))
+        .flatten();
+    match p.kind {
+        ProviderKind::Gemini => {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("model");
+                o.remove("stream");
+            }
+        }
+        ProviderKind::Bedrock => {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("model");
+                o.remove("stream");
+                o.insert("anthropic_version".into(), json!("bedrock-2023-05-31"));
+                if let Some(b) = beta {
+                    o.insert(
+                        "anthropic_beta".into(),
+                        json!(b.split(',').map(str::trim).collect::<Vec<_>>()),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    let bytes = serde_json::to_vec(&body).unwrap();
     let mut rb = p
         .client
-        .post(p.endpoint())
+        .post(&url)
         .header(header::CONTENT_TYPE, "application/json");
-    match p.family {
-        Family::Openai => {
+    match p.kind {
+        ProviderKind::Openai => {
             if let Some(k) = &p.api_key {
                 rb = rb.bearer_auth(k);
             }
         }
-        Family::Anthropic => {
+        ProviderKind::AzureOpenai => {
+            if let Some(k) = &p.api_key {
+                rb = rb.header("api-key", k);
+            }
+        }
+        ProviderKind::Gemini => {
+            if let Some(k) = &p.api_key {
+                rb = rb.header("x-goog-api-key", k);
+            }
+        }
+        ProviderKind::Anthropic => {
             if let Some(k) = &p.api_key {
                 rb = rb.header("x-api-key", k);
             }
@@ -811,15 +990,86 @@ async fn attempt(
                 .flatten()
                 .unwrap_or("2023-06-01");
             rb = rb.header("anthropic-version", version);
-            if same && let Some(b) = header_str(client_headers, "anthropic-beta") {
+            if let Some(b) = beta {
                 rb = rb.header("anthropic-beta", b);
+            }
+        }
+        ProviderKind::Bedrock => {
+            let creds = p.aws.as_ref().ok_or_else(|| {
+                GwError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    "bedrock provider without AWS credentials",
+                )
+            })?;
+            let parsed = reqwest::Url::parse(&url).map_err(|e| {
+                GwError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    e.to_string(),
+                )
+            })?;
+            let host = match parsed.port() {
+                Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or("")),
+                None => parsed.host_str().unwrap_or("").to_string(),
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (amz_date, date) = crate::aws::amz_dates(now);
+            let mut signed = vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("host".to_string(), host),
+                ("x-amz-date".to_string(), amz_date.clone()),
+            ];
+            if let Some(t) = &creds.session_token {
+                signed.push(("x-amz-security-token".to_string(), t.clone()));
+            }
+            let auth = crate::aws::sign(
+                creds,
+                "bedrock",
+                "POST",
+                parsed.path(),
+                "",
+                &signed,
+                &bytes,
+                &amz_date,
+                &date,
+            );
+            rb = rb
+                .header("x-amz-date", amz_date)
+                .header(header::AUTHORIZATION, auth);
+            if let Some(t) = &creds.session_token {
+                rb = rb.header("x-amz-security-token", t);
+            }
+            if stream {
+                rb = rb.header(header::ACCEPT, "application/vnd.amazon.eventstream");
             }
         }
     }
     for (k, v) in &p.headers {
         rb = rb.header(k, v);
     }
-    let rb = rb.body(serde_json::to_vec(&up_body).unwrap());
+    Ok(rb.body(bytes))
+}
+
+async fn attempt(
+    target: &Arc<Target>,
+    client_headers: &HeaderMap,
+    up_body: Value,
+    same: bool,
+    stream: bool,
+    client_family: Family,
+    op: Op,
+) -> Result<AttemptOk, AttemptError> {
+    let p = &target.provider;
+    let tm = &p.timeouts;
+    let inflight = InflightGuard::new(target.clone(), 0);
+    let rb = match upstream_request(target, client_headers, up_body, same, stream, op) {
+        Ok(rb) => rb,
+        Err(e) => return Err(AttemptError::Fatal(e)),
+    };
 
     let started = Instant::now();
     let first_deadline =
@@ -890,7 +1140,10 @@ async fn attempt(
             }
         };
         target.record_success(started.elapsed());
-        let usage = adapters::usage_from_response(p.family, &v);
+        let usage = match op {
+            Op::Chat => adapters::usage_from_response(p.family, &v),
+            Op::Path(_) => generic_usage(&v),
+        };
         let body = if same {
             bytes
         } else {
@@ -934,11 +1187,18 @@ async fn attempt(
 }
 
 /// Per-stream translation / tap state.
+enum Framing {
+    Sse(SseParser),
+    AwsEventStream(crate::aws::EventStreamParser),
+}
+
 struct StreamState {
     client: Family,
     passthrough: bool,
+    /// Passthrough endpoint: read usage generically (`usage` or `response.usage`).
+    generic_usage: bool,
     strip_usage_chunk: bool,
-    parser: SseParser,
+    parser: Framing,
     decoder: StreamDecoder,
     encoder: Option<StreamEncoder>,
     usage: Usage,
@@ -949,17 +1209,26 @@ struct StreamState {
 impl StreamState {
     fn new(
         client: Family,
-        upstream: Family,
+        upstream: &crate::lb::Provider,
         passthrough: bool,
         model: &str,
         include_usage: bool,
+        op: Op,
     ) -> Self {
         Self {
             client,
             passthrough,
-            strip_usage_chunk: passthrough && client == Family::Openai && !include_usage,
-            parser: SseParser::new(),
-            decoder: StreamDecoder::new(upstream),
+            generic_usage: matches!(op, Op::Path(_)),
+            strip_usage_chunk: passthrough
+                && op == Op::Chat
+                && client == Family::Openai
+                && !include_usage,
+            parser: if upstream.kind == ProviderKind::Bedrock {
+                Framing::AwsEventStream(crate::aws::EventStreamParser::new())
+            } else {
+                Framing::Sse(SseParser::new())
+            },
+            decoder: StreamDecoder::new(upstream.family),
             encoder: (!passthrough).then(|| StreamEncoder::new(client, model, include_usage)),
             usage: Usage::default(),
             saw_done: false,
@@ -968,6 +1237,15 @@ impl StreamState {
     }
 
     fn on_event(&mut self, ev: SseEvent, out: &mut Vec<Bytes>) {
+        if self.generic_usage {
+            if ev.data.contains("usage")
+                && let Ok(v) = serde_json::from_str::<Value>(&ev.data)
+            {
+                self.usage.merge(&generic_usage(&v));
+            }
+            out.push(frame(ev.event.as_deref(), &ev.data));
+            return;
+        }
         let events = self.decoder.feed(&ev);
         for e in &events {
             match e {
@@ -991,7 +1269,11 @@ impl StreamState {
 
     fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
         let mut out = Vec::new();
-        for ev in self.parser.feed(chunk) {
+        let evs = match &mut self.parser {
+            Framing::Sse(p) => p.feed(chunk),
+            Framing::AwsEventStream(p) => p.feed(chunk),
+        };
+        for ev in evs {
             self.on_event(ev, &mut out);
         }
         out
@@ -999,7 +1281,11 @@ impl StreamState {
 
     fn finish(&mut self) -> Vec<Bytes> {
         let mut out = Vec::new();
-        for ev in self.parser.finish() {
+        let evs = match &mut self.parser {
+            Framing::Sse(p) => p.finish(),
+            Framing::AwsEventStream(_) => vec![],
+        };
+        for ev in evs {
             self.on_event(ev, &mut out);
         }
         if !self.saw_done
@@ -1021,11 +1307,40 @@ impl StreamState {
             None => {
                 let body = adapters::error_body(self.client, kind, message).to_string();
                 match self.client {
-                    Family::Openai => vec![frame(None, &body)],
+                    Family::Openai | Family::Gemini => vec![frame(None, &body)],
                     Family::Anthropic => vec![frame(Some("error"), &body)],
                 }
             }
         }
+    }
+}
+
+/// Usage from any OpenAI-style body: `usage` or `response.usage`, with either
+/// prompt/completion or input/output token names.
+pub fn generic_usage(v: &Value) -> Usage {
+    let u = match v
+        .get("usage")
+        .filter(|u| u.is_object())
+        .or_else(|| v.get("response").and_then(|r| r.get("usage")))
+    {
+        Some(u) if u.is_object() => u,
+        _ => return Usage::default(),
+    };
+    let g = |a: &str, b: &str| {
+        u.get(a)
+            .or_else(|| u.get(b))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    Usage {
+        input_tokens: g("prompt_tokens", "input_tokens"),
+        output_tokens: g("completion_tokens", "output_tokens"),
+        cached_input_tokens: u
+            .get("prompt_tokens_details")
+            .or_else(|| u.get("input_tokens_details"))
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     }
 }
 

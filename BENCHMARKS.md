@@ -12,5 +12,6 @@ cargo test --release --test overhead -- --ignored --nocapture
 | Phase 0/1 baseline | 0.18 ms | 0.28 ms |
 | QoS phase 2 (budgets, degrade, AIMD, hedging) | 0.16 ms | 0.27 ms |
 | Auth (JWT, mTLS, policies, end-user limits, admin API) | 0.19 ms | 0.29 ms |
+| Providers (Gemini, Azure, Bedrock, passthrough endpoints) | 0.19 ms | 0.30 ms |
 
 Target: under 1 ms added at P99.

@@ -7,8 +7,8 @@ use anyhow::{Context, Result};
 use dashmap::DashMap;
 
 use crate::auth::{Authenticator, Principal};
-use crate::config::{Class, Config, Defaults, Limits, QosConfig, TlsConfig};
-use crate::ir::Family;
+use crate::aws::AwsCreds;
+use crate::config::{Class, Config, Defaults, Limits, ProviderKind, QosConfig, TlsConfig};
 use crate::lb::{AdaptiveLimit, Pool, Provider, Target};
 use crate::qos::Scheduler;
 use crate::ratelimit::Limiter;
@@ -28,11 +28,20 @@ pub struct Runtime {
     pub defaults: Defaults,
 }
 
-fn default_base(f: Family) -> &'static str {
-    match f {
-        Family::Openai => "https://api.openai.com",
-        Family::Anthropic => "https://api.anthropic.com",
+fn default_base(k: ProviderKind, region: &str) -> String {
+    match k {
+        ProviderKind::Openai => "https://api.openai.com".into(),
+        ProviderKind::Anthropic => "https://api.anthropic.com".into(),
+        ProviderKind::Gemini => "https://generativelanguage.googleapis.com".into(),
+        ProviderKind::AzureOpenai => String::new(),
+        ProviderKind::Bedrock => format!("https://bedrock-runtime.{region}.amazonaws.com"),
     }
+}
+
+fn env_or(name: &Option<String>, default: &str) -> Option<String> {
+    std::env::var(name.as_deref().unwrap_or(default))
+        .ok()
+        .filter(|v| !v.is_empty())
 }
 
 impl Runtime {
@@ -47,15 +56,42 @@ impl Runtime {
                 ),
                 (None, None) => None,
             };
+            let region = p
+                .region
+                .clone()
+                .or_else(|| std::env::var("AWS_REGION").ok())
+                .unwrap_or_else(|| "us-east-1".into());
+            let aws = if p.kind == ProviderKind::Bedrock {
+                Some(AwsCreds {
+                    region: region.clone(),
+                    access_key_id: env_or(&p.aws_access_key_id_env, "AWS_ACCESS_KEY_ID")
+                        .with_context(|| format!("provider `{name}`: AWS access key id not set"))?,
+                    secret_access_key: env_or(
+                        &p.aws_secret_access_key_env,
+                        "AWS_SECRET_ACCESS_KEY",
+                    )
+                    .with_context(|| format!("provider `{name}`: AWS secret access key not set"))?,
+                    session_token: env_or(&p.aws_session_token_env, "AWS_SESSION_TOKEN"),
+                })
+            } else {
+                None
+            };
+            let base_url = p
+                .base_url
+                .clone()
+                .unwrap_or_else(|| default_base(p.kind, &region));
+            if base_url.is_empty() {
+                anyhow::bail!("provider `{name}` needs base_url");
+            }
             providers.insert(
                 name.clone(),
                 Arc::new(Provider {
                     name: name.clone(),
-                    family: p.kind,
-                    base_url: p
-                        .base_url
-                        .clone()
-                        .unwrap_or_else(|| default_base(p.kind).to_string()),
+                    kind: p.kind,
+                    family: p.kind.family(),
+                    api_version: p.api_version.clone().unwrap_or_else(|| "2024-10-21".into()),
+                    aws,
+                    base_url,
                     api_key,
                     headers: p
                         .headers

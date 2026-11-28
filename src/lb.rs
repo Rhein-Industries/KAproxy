@@ -14,7 +14,8 @@ use axum::http::HeaderMap;
 use parking_lot::Mutex;
 use rand::Rng;
 
-use crate::config::{DegradeOn, Price, Strategy, Timeouts};
+use crate::aws::AwsCreds;
+use crate::config::{DegradeOn, Price, ProviderKind, Strategy, Timeouts};
 use crate::ir::Family;
 use crate::qos::Scheduler;
 
@@ -22,26 +23,97 @@ const FAILURE_THRESHOLD: u32 = 3;
 const MAX_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_TTFT_MS: f64 = 300.0;
 
+/// What the client asked for: a chat/generation call (translatable across families), or a
+/// same-family passthrough endpoint such as `/v1/embeddings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Chat,
+    Path(&'static str),
+}
+
 #[derive(Debug)]
 pub struct Provider {
     pub name: String,
+    pub kind: ProviderKind,
     pub family: Family,
     pub base_url: String,
     pub api_key: Option<String>,
     pub headers: Vec<(String, String)>,
     pub timeouts: Timeouts,
+    pub api_version: String,
+    pub aws: Option<AwsCreds>,
     /// Pooled HTTP client (HTTP/1.1 + HTTP/2 via ALPN) with this provider's connect timeout.
     pub client: reqwest::Client,
 }
 
 impl Provider {
-    pub fn endpoint(&self) -> String {
+    pub fn new(name: &str, kind: ProviderKind, base_url: &str) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            family: kind.family(),
+            base_url: base_url.into(),
+            api_key: None,
+            headers: vec![],
+            timeouts: Timeouts::default(),
+            api_version: "2024-10-21".into(),
+            aws: None,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    /// Whether this provider can serve `op`.
+    pub fn supports(&self, op: Op) -> bool {
+        match op {
+            Op::Chat => true,
+            Op::Path(_) => !matches!(self.kind, ProviderKind::Bedrock | ProviderKind::Gemini),
+        }
+    }
+
+    pub fn url(&self, model: &str, stream: bool, op: Op) -> String {
         let base = self.base_url.trim_end_matches('/');
-        match self.family {
-            Family::Openai if base.ends_with("/v1") => format!("{base}/chat/completions"),
-            Family::Openai => format!("{base}/v1/chat/completions"),
-            Family::Anthropic if base.ends_with("/v1") => format!("{base}/messages"),
-            Family::Anthropic => format!("{base}/v1/messages"),
+        let strip_v1 = |p: &str| -> String {
+            if base.ends_with("/v1") {
+                format!("{base}{}", p.strip_prefix("/v1").unwrap_or(p))
+            } else {
+                format!("{base}{p}")
+            }
+        };
+        match (self.kind, op) {
+            (ProviderKind::Openai, Op::Chat) => strip_v1("/v1/chat/completions"),
+            (ProviderKind::Anthropic, Op::Chat) => strip_v1("/v1/messages"),
+            (ProviderKind::Openai | ProviderKind::Anthropic, Op::Path(p)) => strip_v1(p),
+            (ProviderKind::AzureOpenai, op) => {
+                let tail = match op {
+                    Op::Chat => "/chat/completions",
+                    Op::Path(p) => p.strip_prefix("/v1").unwrap_or(p),
+                };
+                format!(
+                    "{base}/openai/deployments/{model}{tail}?api-version={}",
+                    self.api_version
+                )
+            }
+            (ProviderKind::Gemini, _) => {
+                let method = if stream {
+                    "streamGenerateContent?alt=sse"
+                } else {
+                    "generateContent"
+                };
+                let base = if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                    base.to_string()
+                } else {
+                    format!("{base}/v1beta")
+                };
+                format!("{base}/models/{model}:{method}")
+            }
+            (ProviderKind::Bedrock, _) => {
+                let method = if stream {
+                    "invoke-with-response-stream"
+                } else {
+                    "invoke"
+                };
+                format!("{base}/model/{}/{method}", crate::aws::uri_encode(model))
+            }
         }
     }
 }
@@ -179,6 +251,7 @@ fn header_f64(h: &HeaderMap, k: &str) -> Option<f64> {
 /// Smallest remaining/limit ratio over the provider's rate-limit headers.
 pub fn quota_fraction(family: Family, h: &HeaderMap) -> Option<f64> {
     let pairs: &[(&str, &str)] = match family {
+        Family::Gemini => &[],
         Family::Openai => &[
             ("x-ratelimit-remaining-tokens", "x-ratelimit-limit-tokens"),
             (
@@ -413,15 +486,7 @@ mod tests {
     use super::*;
 
     fn provider(name: &str) -> Arc<Provider> {
-        Arc::new(Provider {
-            name: name.into(),
-            family: Family::Openai,
-            base_url: "http://x".into(),
-            api_key: None,
-            headers: vec![],
-            timeouts: Timeouts::default(),
-            client: reqwest::Client::new(),
-        })
+        Arc::new(Provider::new(name, ProviderKind::Openai, "http://x"))
     }
 
     fn pool(strategy: Strategy, spec: &[(u32, u32)]) -> Pool {
@@ -446,28 +511,72 @@ mod tests {
 
     #[test]
     fn endpoints() {
-        let mut p = provider("a").clone_like();
-        p.base_url = "https://api.openai.com".into();
-        assert_eq!(p.endpoint(), "https://api.openai.com/v1/chat/completions");
-        p.base_url = "http://vllm:8000/v1/".into();
-        assert_eq!(p.endpoint(), "http://vllm:8000/v1/chat/completions");
-        p.family = Family::Anthropic;
-        p.base_url = "https://api.anthropic.com".into();
-        assert_eq!(p.endpoint(), "https://api.anthropic.com/v1/messages");
-    }
-
-    impl Provider {
-        fn clone_like(&self) -> Provider {
-            Provider {
-                name: self.name.clone(),
-                family: self.family,
-                base_url: self.base_url.clone(),
-                api_key: None,
-                headers: vec![],
-                timeouts: Timeouts::default(),
-                client: self.client.clone(),
-            }
-        }
+        let url = |kind, base: &str, model, stream, op| {
+            Provider::new("a", kind, base).url(model, stream, op)
+        };
+        use ProviderKind::*;
+        assert_eq!(
+            url(Openai, "https://api.openai.com", "m", false, Op::Chat),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            url(Openai, "http://vllm:8000/v1/", "m", false, Op::Chat),
+            "http://vllm:8000/v1/chat/completions"
+        );
+        assert_eq!(
+            url(
+                Openai,
+                "http://vllm:8000/v1",
+                "m",
+                false,
+                Op::Path("/v1/embeddings")
+            ),
+            "http://vllm:8000/v1/embeddings"
+        );
+        assert_eq!(
+            url(Anthropic, "https://api.anthropic.com", "m", true, Op::Chat),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            url(
+                AzureOpenai,
+                "https://x.openai.azure.com",
+                "gpt4o-prod",
+                false,
+                Op::Chat
+            ),
+            "https://x.openai.azure.com/openai/deployments/gpt4o-prod/chat/completions?api-version=2024-10-21"
+        );
+        assert_eq!(
+            url(
+                AzureOpenai,
+                "https://x.openai.azure.com",
+                "emb",
+                false,
+                Op::Path("/v1/embeddings")
+            ),
+            "https://x.openai.azure.com/openai/deployments/emb/embeddings?api-version=2024-10-21"
+        );
+        assert_eq!(
+            url(
+                Gemini,
+                "https://generativelanguage.googleapis.com",
+                "gemini-3-pro",
+                true,
+                Op::Chat
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            url(
+                Bedrock,
+                "https://bedrock-runtime.eu-central-1.amazonaws.com",
+                "anthropic.claude-v1:0",
+                false,
+                Op::Chat
+            ),
+            "https://bedrock-runtime.eu-central-1.amazonaws.com/model/anthropic.claude-v1%3A0/invoke"
+        );
     }
 
     #[test]
