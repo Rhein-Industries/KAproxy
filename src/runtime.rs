@@ -27,6 +27,7 @@ pub struct Runtime {
     pub qos: QosConfig,
     pub defaults: Defaults,
     pub cache_store: crate::config::CacheStore,
+    pub mcp: crate::mcp::McpHub,
 }
 
 fn default_base(k: ProviderKind, region: &str) -> String {
@@ -172,6 +173,7 @@ impl Runtime {
             qos: cfg.qos.clone(),
             defaults: cfg.defaults.clone(),
             cache_store: cfg.cache.clone(),
+            mcp: crate::mcp::McpHub::build(cfg)?,
         })
     }
 

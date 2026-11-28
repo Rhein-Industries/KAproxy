@@ -103,6 +103,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
+        .route("/mcp", post(crate::mcp::handle).get(crate::mcp::no_stream))
+        .route(
+            "/mcp/{server}",
+            post(crate::mcp::handle).get(crate::mcp::no_stream),
+        )
         .route(
             "/v1/messages/count_tokens",
             passthrough(Family::Anthropic, "/v1/messages/count_tokens"),

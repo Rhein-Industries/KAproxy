@@ -9,6 +9,7 @@ pub mod cluster;
 pub mod config;
 pub mod ir;
 pub mod lb;
+pub mod mcp;
 pub mod metrics;
 pub mod policy;
 pub mod qos;

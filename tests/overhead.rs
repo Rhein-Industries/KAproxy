@@ -29,7 +29,9 @@ async fn passthrough_overhead() {
     };
     let gw = gateway(&yaml).await;
     if let Some(c) = &kaproxy::config::Config::parse(&yaml).unwrap().cluster {
-        kaproxy::cluster::Cluster::new(c).unwrap().spawn(gw.state.clone());
+        kaproxy::cluster::Cluster::new(c)
+            .unwrap()
+            .spawn(gw.state.clone());
         println!("cluster mode on");
     }
     let body = json!({"model": "chat", "messages": [{"role": "user", "content": "hi"}]});

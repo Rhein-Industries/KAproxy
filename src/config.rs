@@ -33,6 +33,9 @@ pub struct Config {
     /// Share limits, budgets and runtime keys between gateway instances through Redis
     /// (read once at startup).
     pub cluster: Option<ClusterConfig>,
+    /// Upstream MCP servers, aggregated behind `POST /mcp`.
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -312,6 +315,47 @@ pub struct AppConfig {
     pub policy: Policy,
     /// Limits applied per end user (from `x-kaproxy-user`, the JWT `user_claim`, or the body's `user`).
     pub end_user_limits: Option<Limits>,
+    /// Access to MCP servers through `/mcp`. Without this the app sees no MCP tools.
+    pub mcp: Option<AppMcp>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppMcp {
+    /// MCP servers (names under `mcp_servers`) this app may use. `["*"]` for all.
+    pub servers: Vec<String>,
+    /// Tool globs, as the app sees them (`server__tool`). Empty means all tools of the servers.
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    /// Tool globs that are always refused; checked before `allow_tools`.
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    /// Tool calls per minute for this app, across all MCP servers.
+    pub calls_per_min: Option<u64>,
+}
+
+/// An upstream MCP server (Streamable HTTP transport).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub url: String,
+    /// Bearer token sent upstream, from this environment variable. Apps never see it.
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Per-call timeout.
+    #[serde(default = "default_mcp_timeout")]
+    pub timeout_ms: u64,
+    /// How long a server's tool list is cached.
+    #[serde(default = "default_mcp_list_ttl")]
+    pub tools_ttl_ms: u64,
+}
+
+fn default_mcp_timeout() -> u64 {
+    60_000
+}
+fn default_mcp_list_ttl() -> u64 {
+    60_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -574,6 +618,31 @@ impl Config {
             && !(0.0..=1.0).contains(&t.sample_ratio)
         {
             bail!("telemetry.sample_ratio must be between 0 and 1");
+        }
+        for name in self.mcp_servers.keys() {
+            if name.is_empty()
+                || name.contains("__")
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                bail!("mcp server name `{name}` must be [A-Za-z0-9_-] without `__`");
+            }
+        }
+        for t in &self.tenants {
+            for a in &t.apps {
+                if let Some(m) = &a.mcp {
+                    for s in &m.servers {
+                        if s != "*" && !self.mcp_servers.contains_key(s) {
+                            bail!(
+                                "app `{}/{}` references unknown mcp server `{s}`",
+                                t.id,
+                                a.id
+                            );
+                        }
+                    }
+                }
+            }
         }
         for (alias, m) in &self.models {
             if m.targets.is_empty() {
