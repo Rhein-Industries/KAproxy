@@ -4,19 +4,26 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use dashmap::DashMap;
 
 use crate::auth::{Authenticator, Principal};
-use crate::config::{Class, Config, Defaults, QosConfig};
+use crate::config::{Class, Config, Defaults, Limits, QosConfig, TlsConfig};
 use crate::ir::Family;
 use crate::lb::{AdaptiveLimit, Pool, Provider, Target};
 use crate::qos::Scheduler;
 use crate::ratelimit::Limiter;
+
+const MAX_END_USERS: usize = 100_000;
 
 pub struct Runtime {
     pub auth: Authenticator,
     pub pools: BTreeMap<String, Pool>,
     pub tenant_limits: HashMap<String, Arc<Limiter>>,
     pub app_limits: HashMap<Arc<str>, Arc<Limiter>>,
+    /// Per-end-user limit templates by `tenant/app`, and the limiters created from them.
+    pub end_user_limits: HashMap<Arc<str>, Limits>,
+    pub end_user_limiters: DashMap<(Arc<str>, Arc<str>), Arc<Limiter>>,
+    pub tls: Option<TlsConfig>,
     pub qos: QosConfig,
     pub defaults: Defaults,
 }
@@ -104,13 +111,15 @@ impl Runtime {
 
         let mut tenant_limits = HashMap::new();
         let mut app_limits = HashMap::new();
+        let mut end_user_limits = HashMap::new();
         for t in &cfg.tenants {
             tenant_limits.insert(t.id.clone(), Arc::new(Limiter::from_limits(&t.limits)));
             for a in &t.apps {
-                app_limits.insert(
-                    Arc::from(format!("{}/{}", t.id, a.id)),
-                    Arc::new(Limiter::from_limits(&a.limits)),
-                );
+                let key: Arc<str> = Arc::from(format!("{}/{}", t.id, a.id));
+                if let Some(l) = &a.end_user_limits {
+                    end_user_limits.insert(key.clone(), l.clone());
+                }
+                app_limits.insert(key, Arc::new(Limiter::from_limits(&a.limits)));
             }
         }
 
@@ -119,6 +128,9 @@ impl Runtime {
             pools,
             tenant_limits,
             app_limits,
+            end_user_limits,
+            end_user_limiters: DashMap::new(),
+            tls: cfg.tls.clone(),
             qos: cfg.qos.clone(),
             defaults: cfg.defaults.clone(),
         })
@@ -126,12 +138,31 @@ impl Runtime {
 
     /// Limiters that apply to a principal, outermost first.
     pub fn limiters_for(&self, p: &Principal) -> Vec<Arc<Limiter>> {
-        let mut v = Vec::with_capacity(2);
-        if let Some(l) = self.tenant_limits.get(&p.tenant) {
+        let mut v = Vec::with_capacity(3);
+        if let Some(l) = self.tenant_limits.get(&*p.tenant) {
             v.push(l.clone());
         }
         if let Some(l) = self.app_limits.get(&p.app_key) {
             v.push(l.clone());
+        }
+        if let (Some(user), Some(tmpl)) = (&p.end_user, self.end_user_limits.get(&p.app_key)) {
+            let key = (p.app_key.clone(), user.clone());
+            let l = match self.end_user_limiters.get(&key) {
+                Some(l) => l.clone(),
+                None => {
+                    // Bound memory: idle per-user limiters are cheap to recreate.
+                    if self.end_user_limiters.len() > MAX_END_USERS {
+                        self.end_user_limiters.retain(|_, l| {
+                            l.inflight.load(std::sync::atomic::Ordering::Relaxed) > 0
+                        });
+                    }
+                    self.end_user_limiters
+                        .entry(key)
+                        .or_insert_with(|| Arc::new(Limiter::from_limits(tmpl)))
+                        .clone()
+                }
+            };
+            v.push(l);
         }
         v
     }

@@ -2,7 +2,7 @@
 
 A QoS-first AI API gateway in Rust. One static binary that sits between your apps and LLM providers and decides **who gets capacity, when, and from which upstream**.
 
-- **App auth**: tenant → app → virtual key. Keys are stored as SHA-256 hashes; provider keys never reach apps.
+- **App auth**: tenant → app → credential. Credentials can be virtual keys (stored as SHA-256 hashes, with optional expiry and per-key model scope), OIDC/JWT tokens (HS256 or JWKS with RS/ES/EdDSA), or mTLS client certificates (SPIFFE IDs, DNS SANs, CN). Per-app policies use declarative limits plus CEL rules, and limits can apply per end user. An admin API creates and revokes keys at runtime. Provider keys never reach apps.
 - **QoS**: priority classes (`interactive`, `standard`, `batch`, `background`) with weighted fair queuing between classes and deficit round-robin between apps inside a class. Token and request budgets per tenant and app, estimated up front and reconciled with real usage. Requests wait for capacity when their deadline allows instead of getting an instant 429.
 - **Load balancing**: latency-, load- and quota-aware routing (EWMA time-to-first-token, in-flight requests, error rate, remaining provider quota from rate-limit headers), circuit breakers, tiered fallback, and failover that is only ever done before the first byte reaches the client.
 - **Formats**: OpenAI Chat Completions and Anthropic Messages, streaming and non-streaming, in any combination. Same-family traffic is passed through; cross-family traffic is translated through a canonical IR (tools, tool results, images, system prompts, stop reasons, usage and cached tokens).
@@ -46,6 +46,11 @@ curl localhost:8080/v1/messages -H "x-api-key: $KAPROXY_KEY" -H "anthropic-versi
 | `GET /v1/models` | Aliases this key may use (Anthropic shape if `anthropic-version` is sent) |
 | `GET /metrics` | Prometheus metrics |
 | `GET /healthz` | Liveness |
+| `GET /admin/status` | Pools, targets (health, EWMA TTFT, quota), queues, tenant/app headroom |
+| `GET/POST /admin/keys`, `DELETE /admin/keys/{id}` | List, create and revoke keys at runtime (config keys are revoked as `tenant/app/key_id`) |
+| `POST /admin/reload` | Reload the config file (same as SIGHUP) |
+
+Admin routes need one of `admin.keys` as a bearer token. Runtime keys and revocations persist to `admin.key_store` (hashes only) and survive reloads.
 
 Request headers the gateway understands:
 
@@ -54,13 +59,14 @@ Request headers the gateway understands:
 | `x-kaproxy-class` | Lower the request's QoS class (it can never be raised above the app's class) |
 | `x-kaproxy-deadline-ms` | Max time to wait for admission and scheduling (capped by the class's `max_queue_ms`) |
 | `x-kaproxy-affinity` | Explicit key for the `affinity` strategy |
+| `x-kaproxy-user` | End-user id for per-user limits and policies (otherwise the JWT `user_claim`, then the body's `user` / `metadata.user_id`) |
 
 Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy-attempts`, `x-kaproxy-class`, `x-kaproxy-queue-ms`, and `x-kaproxy-degraded` (`from -> to`) when the request was moved to another alias.
 
 ## How a request flows
 
-1. **Authenticate**: `Authorization: Bearer` or `x-api-key` → hashed lookup → principal (tenant, app, key, class).
-2. **Authorize**: the app's `allow_models` list.
+1. **Authenticate**: `Authorization: Bearer` or `x-api-key`. A JWT is verified against the issuers configured on apps. Anything else is a hashed key lookup (config keys, then runtime keys), with expiry and revocation checks. With no token, a verified client certificate is matched against `mtls` subjects. The result is a principal: tenant, app, key, class and end user.
+2. **Authorize**: the app's `allow_models`, narrowed by the key's `allow_models`, then the app's `policy` (`max_tokens`, `max_request_bytes`, `allow_tools`, `deny_tools`, `stream`, and CEL `rules`). Violations return 403.
 3. **Estimate**: about 4 bytes per input token, plus `max_tokens` (or `defaults.estimate_max_tokens`).
 4. **Admit**: tenant and app token buckets, request buckets, dollar budgets and concurrency caps, checked and charged atomically. The dollar estimate uses the most expensive primary target in the pool. If a bucket is short, the request waits for refill when that fits in its deadline. If the dollar budget is short and the pool has `degrade_to`, the request moves to that alias. Otherwise it gets 429 with `retry-after`.
 5. **Schedule**: if the model pool has `max_inflight` and is full, the request first tries `degrade_to` (when `degrade_on` includes `saturated`) if that pool has a free slot; otherwise it queues in its class. Classes are served by stride scheduling on estimated tokens (weights default to 8/4/1/0), apps within a class by deficit round-robin. Weight-0 classes run only when the others are idle. If the deadline passes first, the request gets 503 with `retry-after`.
@@ -85,7 +91,11 @@ See [`kaproxy.example.yaml`](kaproxy.example.yaml). The main pieces are:
 
 - `providers`: `kind: openai | anthropic`, `base_url`, `api_key` or `api_key_env`, extra `headers`, and `timeouts` (`connect_ms`, `ttft_ms`, `idle_ms`, `request_ms`). Use `kind: openai` for any Chat Completions compatible server (vLLM, SGLang, Ollama's `/v1`, Groq, Mistral and so on).
 - `models`: alias → `strategy`, optional `max_inflight` (enables QoS queuing for that pool), `max_attempts`, `degrade_to` + `degrade_on: [budget, saturated]`, `adaptive: { min, max }`, `hedge_after_ms`, and `targets` with `provider`, `model`, `weight`, `tier` and `price` (`input_per_mtok`, `output_per_mtok`, optional `cached_input_per_mtok`, in USD per million tokens).
-- `tenants[]` and `tenants[].apps[]`: `limits` (`tokens_per_min`, `requests_per_min`, `max_concurrency`, `usd_per_day`, `usd_per_month`). Apps also have `class`, `allow_models` and `keys` (`sha256`, or `key` / `key_env` for development).
+- `tenants[]` and `tenants[].apps[]`: `limits` (`tokens_per_min`, `requests_per_min`, `max_concurrency`, `usd_per_day`, `usd_per_month`). Apps also have `class`, `allow_models`, `end_user_limits`, `policy`, `auth` (`{type: jwt, issuer, audience, jwks_url | hs256_secret_env, user_claim}` or `{type: mtls, subjects}`) and `keys` (`sha256`, or `key` / `key_env` for development; optional `expires_at` and `allow_models`).
+- `admin`: `keys` and `key_store`.
+- `tls`: `cert`, `key`, and optional `client_ca` to accept client certificates. Clients without a certificate can still use keys or JWTs.
+
+CEL rules see `request` (`model`, `max_tokens`, `stream`, `tools`, `bytes`, `messages`, `user`) and `principal` (`tenant`, `app`, `key`, `class`, `end_user`, `via`). For example: `principal.class == 'batch' || request.max_tokens <= 4096`.
 - `qos.classes`: `weight` and `max_queue_ms` per class.
 
 ## Metrics
@@ -117,8 +127,8 @@ These were picked so the work could start. Each is easy to revisit.
 | Prometheus (phase 1) | Done. OpenTelemetry traces are not wired up yet (structured JSON logs only). |
 | QoS classes, fair queues, deadlines (phase 2) | Done |
 | Dollar budgets, degradation ladder, adaptive (AIMD) limits, hedging (phase 2) | Done |
-| JWT/OIDC, mTLS, CEL policies (phase 2) | Not built |
-| Redis-backed cluster, Bedrock/Vertex/Azure, MCP/A2A, realtime, admin API (phase 3) | Not built |
+| JWT/OIDC, mTLS (incl. SPIFFE IDs), CEL policies, key expiry and scopes, end-user limits, admin API (phase 2/3) | Done |
+| Redis-backed cluster, Bedrock/Vertex/Azure, MCP/A2A, realtime (phase 3) | Not built |
 
 Known limitations:
 
