@@ -1250,6 +1250,7 @@ fn upstream_request(
     same: bool,
     stream: bool,
     op: Op,
+    gcp_token: Option<reqwest::header::HeaderValue>,
 ) -> Result<reqwest::RequestBuilder, GwError> {
     let p = &target.provider;
     let url = p.url(&target.model, stream, op);
@@ -1257,10 +1258,16 @@ fn upstream_request(
         .then(|| header_str(client_headers, "anthropic-beta"))
         .flatten();
     match p.kind {
-        ProviderKind::Gemini => {
+        ProviderKind::Gemini | ProviderKind::Vertex => {
             if let Some(o) = body.as_object_mut() {
                 o.remove("model");
                 o.remove("stream");
+            }
+        }
+        ProviderKind::VertexAnthropic => {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("model");
+                o.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
             }
         }
         ProviderKind::Bedrock => {
@@ -1297,6 +1304,21 @@ fn upstream_request(
         ProviderKind::Gemini => {
             if let Some(k) = &p.api_key {
                 rb = rb.header("x-goog-api-key", k);
+            }
+        }
+        ProviderKind::Vertex | ProviderKind::VertexAnthropic => {
+            match gcp_token {
+                Some(t) => rb = rb.header(header::AUTHORIZATION, t),
+                None => {
+                    if let Some(k) = &p.api_key {
+                        rb = rb.header("x-goog-api-key", k);
+                    }
+                }
+            }
+            if let Some(b) = beta
+                && p.kind == ProviderKind::VertexAnthropic
+            {
+                rb = rb.header("anthropic-beta", b);
             }
         }
         ProviderKind::Anthropic => {
@@ -1433,7 +1455,22 @@ async fn attempt_inner(
     let p = &target.provider;
     let tm = &p.timeouts;
     let inflight = InflightGuard::new(target.clone(), 0);
-    let rb = match upstream_request(target, client_headers, up_body, same, stream, op) {
+    let gcp_token = match &p.gcp {
+        // Cached: one atomic load. Only a cold or expired cache waits for the token endpoint.
+        Some(auth) => match auth.header().await {
+            Ok(t) => Some(t),
+            Err(e) => {
+                target.record_failure(None);
+                return Err(AttemptError::Retryable(GwError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    format!("{}: {e}", target.id),
+                )));
+            }
+        },
+        None => None,
+    };
+    let rb = match upstream_request(target, client_headers, up_body, same, stream, op, gcp_token) {
         Ok(rb) => rb,
         Err(e) => return Err(AttemptError::Fatal(e)),
     };

@@ -8,6 +8,7 @@ pub mod aws;
 pub mod cache;
 pub mod cluster;
 pub mod config;
+pub mod gcp;
 pub mod ir;
 pub mod lb;
 pub mod mcp;
