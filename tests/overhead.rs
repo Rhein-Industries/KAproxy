@@ -127,3 +127,51 @@ async fn cache_hit_latency() {
         pct(&mut v, 0.99)
     );
 }
+
+/// Total latency of a semantic hit: exact miss, one embedding call to an in-process mock,
+/// index scan, response from memory. A real embedding API adds its own round trip on top.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn semantic_hit_latency() {
+    use axum::routing::post;
+    let up = mock(false, Behavior::Ok).await;
+    let emb = axum::Router::new().route(
+        "/v1/embeddings",
+        post(|| async {
+            let v: Vec<f32> = (0..1536).map(|i| ((i * 7919) % 101) as f32).collect();
+            axum::Json(json!({"data": [{"embedding": v}]}))
+        }),
+    );
+    let emb_url = spawn(emb).await;
+    let yaml = format!(
+        "providers: {{ p: {{ kind: openai, base_url: \"{}\" }}, e: {{ kind: openai, base_url: \"{emb_url}\" }} }}\nmodels: {{ chat: {{ cache: {{ ttl: 1h, semantic: {{ embedding_model: emb }} }}, targets: [{{ provider: p, model: m }}] }}, emb: {{ targets: [{{ provider: e, model: x }}] }} }}\ntenants: [{{ id: t, apps: [{{ id: a, keys: [{{ id: k, key: bench }}] }}] }}]\n",
+        up.url
+    );
+    let gw = gateway(&yaml).await;
+    let seed = json!({"model": "chat", "messages": [{"role": "user", "content": "hi"}]});
+    gw.post("/v1/chat/completions", "bench", seed)
+        .send()
+        .await
+        .unwrap();
+    let body = json!({"model": "chat", "messages": [{"role": "user", "content": "hello"}]});
+    let mut v = Vec::with_capacity(3000);
+    for i in 0..3200 {
+        let t = Instant::now();
+        let r = gw
+            .post("/v1/chat/completions", "bench", body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["x-kaproxy-cache"], "semantic");
+        r.bytes().await.unwrap();
+        if i >= 200 {
+            v.push(t.elapsed());
+        }
+    }
+    assert_eq!(up.hits(), 1);
+    println!(
+        "semantic hit p50 {:?}  p99 {:?}",
+        pct(&mut v, 0.5),
+        pct(&mut v, 0.99)
+    );
+}
