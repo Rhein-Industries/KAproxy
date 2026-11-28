@@ -27,6 +27,15 @@ providers:
   bedrock:
     kind: bedrock
     region: us-east-1           # credentials from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
+  vertex:
+    kind: vertex                # Gemini on Vertex AI; vertex_anthropic for Claude models
+    project: my-gcp-project     # default: key file project_id, then GOOGLE_CLOUD_PROJECT
+    location: europe-west4      # default: GOOGLE_CLOUD_LOCATION, then global
+    # credentials_file: /etc/kaproxy/sa.json   # default: Application Default Credentials
+  vertex-claude:
+    kind: vertex_anthropic      # targets use Vertex ids, e.g. claude-sonnet-4-5@20250929
+    project: my-gcp-project
+    location: global
 
 models:
   chat-default:
@@ -37,18 +46,39 @@ models:
     hedge_after_ms: 1500        # interactive only: race a second target if the first is slow
     degrade_to: chat-cheap      # when over dollar budget or saturated
     degrade_on: [budget, saturated]
-    cache: { ttl: 10m, scope: tenant }  # exact-match responses; clients opt out with x-kaproxy-cache: bypass
+    cache:
+      ttl: 10m
+      scope: tenant             # exact-match responses; clients opt out with x-kaproxy-cache: bypass
+      semantic:                 # opt-in: on an exact miss, serve a cached answer to a reworded prompt
+        embedding_model: embed  # an alias serving /v1/embeddings
+        threshold: 0.95         # minimum cosine similarity
     targets:
       - { provider: anthropic, model: claude-sonnet-5-5, weight: 3, price: { input_per_mtok: 3, output_per_mtok: 15 } }
       - { provider: openai, model: gpt-5.5-mini, tier: 1, price: { input_per_mtok: 0.25, output_per_mtok: 2 } }   # fallback tier
   chat-cheap:
     targets:
       - { provider: openai, model: gpt-5.5-nano, price: { input_per_mtok: 0.05, output_per_mtok: 0.4 } }
+  embed:
+    targets:
+      - { provider: openai, model: text-embedding-3-small }
+  voice:                        # realtime sessions: GET /v1/realtime?model=voice
+    max_inflight: 50            # each open session holds one slot; extra sessions queue by class
+    targets:
+      - { provider: openai, model: gpt-realtime, price: { input_per_mtok: 4, cached_input_per_mtok: 0.4, output_per_mtok: 16, audio_input_per_mtok: 32, audio_output_per_mtok: 64 } }
+      - { provider: azure, model: my-realtime-deployment, tier: 1 }
+  live:                         # Gemini Live: setup.model = "models/live"
+    targets:
+      - { provider: gemini, model: gemini-live-2.5-flash-preview }
   chat-cached:
     strategy: affinity          # same conversation -> same upstream, keeps prompt caches warm
     targets:
       - { provider: anthropic, model: claude-sonnet-5-5 }
       - { provider: local-vllm, model: llama-4-70b }
+
+realtime:
+  max_session_secs: 3600        # hard cap per session
+  idle_timeout_secs: 600        # close after this long with no message either way (0 = never)
+  estimate_tokens: 8192         # reserved at session start; live usage replaces it once larger
 
 qos:
   classes:
@@ -68,11 +98,24 @@ tenants:
         keys:
           # generate with: kaproxy gen-key
           - { id: support-bot-1, sha256: 3f1f2d0c0b7d1f1b8b6f4d6e0a9c2e8b1d3a5c7e9f0b2d4f6a8c0e2a4c6e8f0a }
+        a2a:                    # A2A agents this app may call through /a2a/{agent}
+          agents: [researcher]  # or ["*"]
+          deny_skills: ["*__admin_*"]
+          calls_per_min: 120
+          allow_push_notifications: false
         policy:
           max_tokens: 4096
           deny_tools: [shell]
           rules:
             - { expr: "request.messages <= 200", message: "conversation too long" }
+        mcp:                          # POST /mcp access; globs are server__name (tools, prompts)
+          servers: [docs]             # or ["*"]
+          deny_tools: ["*__delete_*"]
+          # allow_prompts: ["docs__*"]
+          deny_prompts: ["*__admin_*"]
+          # resources match server__<original uri>; read with kaproxy://docs/<original uri>
+          deny_resources: ["docs__file:///internal/*"]
+          calls_per_min: 120          # tools/call + prompts/get + resources/read
       - id: web-frontend
         class: interactive
         auth:
@@ -102,6 +145,9 @@ admin:
 cache:
   max_bytes: 268435456          # 256 MiB of cached bodies, LRU-evicted
   max_entry_bytes: 4194304
+  semantic:
+    max_bytes: 67108864         # 64 MiB of int8 vectors
+    # redis: {}                 # share semantic entries between instances (uses cluster.redis_url)
 
 telemetry:                      # OTLP/HTTP traces; omit to disable (OTEL_EXPORTER_OTLP_ENDPOINT also enables it)
   otlp_endpoint: http://otel-collector:4318
@@ -113,6 +159,20 @@ telemetry:                      # OTLP/HTTP traces; omit to disable (OTEL_EXPORT
 #   prefix: kaproxy
 #   sync_interval_ms: 100
 
-mcp_servers:                    # aggregated behind POST /mcp as server__tool
+mcp_servers:                    # aggregated behind POST /mcp: tools/prompts as server__name, resources as kaproxy://server/uri
   docs: { url: "http://docs-mcp:8000/mcp" }
   # github: { url: "https://mcp.example.com/mcp", token_env: GITHUB_MCP_TOKEN }
+
+a2a_agents:                     # A2A (JSON-RPC) agents behind /a2a/{agent}
+  researcher:
+    url: "http://researcher:9000/a2a"
+    # card_url defaults to {origin}/.well-known/agent-card.json
+    # token_env: RESEARCHER_TOKEN
+    # headers: { x-api-key: "${RESEARCHER_API_KEY}" }
+    timeout_ms: 300000
+    card_ttl_ms: 300000
+
+# a2a_gateway:
+#   public_url: https://gateway.example.com   # base URL written into agent cards
+#   task_secret_env: KAPROXY_A2A_SECRET        # same value on every instance (>= 32 bytes)
+#   max_body_bytes: 4194304

@@ -74,6 +74,9 @@ async fn serve(path: PathBuf) -> Result<()> {
     if let Some(c) = &cfg.cluster {
         kaproxy::cluster::Cluster::new(c)?.spawn(state.clone());
     }
+    if let Some(r) = &cfg.cache.semantic.redis {
+        kaproxy::semantic::Share::new(r, cfg.cluster.as_ref())?.spawn(&state.semantic);
+    }
     spawn_reload(state.clone());
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -86,6 +89,11 @@ async fn serve(path: PathBuf) -> Result<()> {
         }
         None => {
             tracing::info!(%listen, "kaproxy listening");
+            // Small realtime frames and SSE chunks must not wait on Nagle's algorithm.
+            use axum::serve::ListenerExt;
+            let listener = listener.tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
             axum::serve(listener, router(state))
                 .with_graceful_shutdown(shutdown())
                 .await?;
