@@ -22,7 +22,16 @@ async fn passthrough_overhead() {
         "providers: {{ p: {{ kind: openai, base_url: \"{}\" }} }}\nmodels: {{ chat: {{ targets: [{{ provider: p, model: m }}] }} }}\ntenants: [{{ id: t, apps: [{{ id: a, limits: {{ tokens_per_min: 1000000000 }}, keys: [{{ id: k, key: bench }}] }}] }}]\n",
         up.url
     );
+    // KAPROXY_BENCH_REDIS=redis://... measures with cluster sync running.
+    let yaml = match std::env::var("KAPROXY_BENCH_REDIS") {
+        Ok(u) => format!("{yaml}cluster: {{ redis_url: \"{u}\", sync_interval_ms: 20 }}\n"),
+        Err(_) => yaml,
+    };
     let gw = gateway(&yaml).await;
+    if let Some(c) = &kaproxy::config::Config::parse(&yaml).unwrap().cluster {
+        kaproxy::cluster::Cluster::new(c).unwrap().spawn(gw.state.clone());
+        println!("cluster mode on");
+    }
     let body = json!({"model": "chat", "messages": [{"role": "user", "content": "hi"}]});
     let direct_body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
     let http = reqwest::Client::new();

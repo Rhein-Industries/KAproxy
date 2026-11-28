@@ -71,6 +71,9 @@ async fn serve(path: PathBuf) -> Result<()> {
     let listen = cfg.listen.clone();
     let keys = KeyStore::open(cfg.admin.key_store.clone().map(PathBuf::from))?;
     let state = AppState::with(Runtime::build(&cfg)?, keys, Some(path));
+    if let Some(c) = &cfg.cluster {
+        kaproxy::cluster::Cluster::new(c)?.spawn(state.clone());
+    }
     spawn_reload(state.clone());
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

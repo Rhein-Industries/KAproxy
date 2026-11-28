@@ -107,3 +107,8 @@ telemetry:                      # OTLP/HTTP traces; omit to disable (OTEL_EXPORT
   otlp_endpoint: http://otel-collector:4318
   service_name: kaproxy
   sample_ratio: 0.1
+
+# cluster:                      # share limits, budgets and runtime keys between instances
+#   redis_url_env: KAPROXY_REDIS_URL
+#   prefix: kaproxy
+#   sync_interval_ms: 100

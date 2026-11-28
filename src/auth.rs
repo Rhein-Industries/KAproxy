@@ -469,6 +469,18 @@ pub struct KeyStore {
     keys: DashMap<String, DynamicKey>,
     revoked: DashMap<String, ()>,
     path: Mutex<Option<PathBuf>>,
+    /// Changes waiting to be pushed to the cluster (only collected in cluster mode).
+    outbox: Mutex<Option<Vec<KeyOp>>>,
+}
+
+/// A key-store change, replicated through the cluster backend.
+#[derive(Debug, Clone)]
+pub enum KeyOp {
+    Put(DynamicKey),
+    /// Delete a runtime key by hash.
+    Del(String),
+    /// Revoke a config key by `tenant/app/key_id`.
+    Revoke(String),
 }
 
 impl KeyStore {
@@ -505,18 +517,77 @@ impl KeyStore {
     }
 
     pub fn insert(&self, k: DynamicKey) -> Result<()> {
+        self.record(KeyOp::Put(k.clone()));
         self.keys.insert(k.sha256.clone(), k);
         self.persist()
     }
 
+    fn record(&self, op: KeyOp) {
+        if let Some(o) = self.outbox.lock().as_mut() {
+            o.push(op);
+        }
+    }
+
+    /// Start collecting changes for the cluster backend.
+    pub fn enable_outbox(&self) {
+        let mut o = self.outbox.lock();
+        if o.is_none() {
+            *o = Some(Vec::new());
+        }
+    }
+
+    /// Re-queue a change whose push failed.
+    pub fn requeue(&self, op: KeyOp) {
+        self.record(op);
+    }
+
+    pub fn drain_ops(&self) -> Vec<KeyOp> {
+        self.outbox
+            .lock()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Replace the contents with the cluster's view (keeps the local file in step).
+    pub fn replace(&self, keys: Vec<DynamicKey>, revoked: Vec<String>) {
+        self.keys.retain(|h, _| keys.iter().any(|k| &k.sha256 == h));
+        for k in keys {
+            self.keys.insert(k.sha256.clone(), k);
+        }
+        self.revoked.retain(|r, _| revoked.contains(r));
+        for r in revoked {
+            self.revoked.insert(r, ());
+        }
+        if let Err(e) = self.persist() {
+            tracing::warn!(error = %e, "persisting key store");
+        }
+    }
+
+    /// Everything currently held, for seeding the cluster backend.
+    pub fn snapshot(&self) -> (Vec<DynamicKey>, Vec<String>) {
+        (
+            self.list(),
+            self.revoked.iter().map(|r| r.key().clone()).collect(),
+        )
+    }
+
     /// Revoke a runtime key by id, or a config key by `tenant/app/key_id`.
     pub fn revoke(&self, id: &str) -> Result<bool> {
-        let before = self.keys.len();
-        self.keys
-            .retain(|_, k| format!("{}/{}", k.app_key, k.id) != id && k.id != id);
-        let removed = self.keys.len() != before;
+        let gone: Vec<String> = self
+            .keys
+            .iter()
+            .filter(|k| format!("{}/{}", k.app_key, k.id) == id || k.id == id)
+            .map(|k| k.sha256.clone())
+            .collect();
+        for h in &gone {
+            self.keys.remove(h);
+            self.record(KeyOp::Del(h.clone()));
+        }
+        let removed = !gone.is_empty();
         if !removed {
             self.revoked.insert(id.to_string(), ());
+            self.record(KeyOp::Revoke(id.to_string()));
         }
         self.persist()?;
         Ok(removed)

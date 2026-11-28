@@ -46,6 +46,8 @@ pub struct AppState {
     pub config_path: Option<std::path::PathBuf>,
     /// Response cache; survives reloads (its size is fixed at startup).
     pub cache: Arc<ResponseCache>,
+    /// Cluster link health, when cluster mode is on.
+    pub cluster: std::sync::OnceLock<Arc<crate::cluster::Status>>,
 }
 
 impl AppState {
@@ -56,6 +58,7 @@ impl AppState {
     pub fn with(rt: Runtime, keys: KeyStore, config_path: Option<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             cache: Arc::new(ResponseCache::new(&rt.cache_store)),
+            cluster: Default::default(),
             runtime: ArcSwap::from_pointee(rt),
             metrics: crate::metrics::install(),
             keys,

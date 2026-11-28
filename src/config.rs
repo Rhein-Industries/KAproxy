@@ -30,6 +30,49 @@ pub struct Config {
     pub cache: CacheStore,
     /// OpenTelemetry trace export (read once at startup).
     pub telemetry: Option<TelemetryConfig>,
+    /// Share limits, budgets and runtime keys between gateway instances through Redis
+    /// (read once at startup).
+    pub cluster: Option<ClusterConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// `redis://host:6379/0` or `rediss://...`. Or set `redis_url_env`.
+    pub redis_url: Option<String>,
+    pub redis_url_env: Option<String>,
+    /// Prefix for every Redis key, so several gateways can share one Redis.
+    #[serde(default = "default_prefix")]
+    pub prefix: String,
+    /// How often local buckets are reconciled with the cluster. Cluster-wide limits can be
+    /// overshot by roughly this long's worth of traffic from the other instances.
+    #[serde(default = "default_sync_ms")]
+    pub sync_interval_ms: u64,
+    /// Limiters unused locally for this long are not synced (end-user limiters especially).
+    #[serde(default = "default_idle_s")]
+    pub idle_after_s: u64,
+}
+
+fn default_prefix() -> String {
+    "kaproxy".into()
+}
+fn default_sync_ms() -> u64 {
+    100
+}
+fn default_idle_s() -> u64 {
+    120
+}
+
+impl ClusterConfig {
+    pub fn url(&self) -> Result<String> {
+        match (&self.redis_url, &self.redis_url_env) {
+            (Some(u), _) => Ok(u.clone()),
+            (None, Some(e)) => {
+                std::env::var(e).with_context(|| format!("cluster: env var {e} is not set"))
+            }
+            (None, None) => bail!("cluster needs redis_url or redis_url_env"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -10,6 +10,7 @@ A QoS-first AI API gateway in Rust. One static binary that sits between your app
 - **Cost control**: per-target prices, rolling daily and monthly dollar budgets per tenant and app, and a degradation ladder that moves a request to a cheaper or less busy alias instead of rejecting it.
 - **Response cache**: exact-match cache per model alias, scoped to the tenant, the app or globally, for streamed and non-streamed responses. A hit is replayed byte for byte, costs no budget and takes about 0.1 ms.
 - **Observability**: Prometheus metrics, JSON logs, and OpenTelemetry traces over OTLP/HTTP with GenAI semantic-convention attributes. W3C `traceparent` is continued from the client and passed to the upstream.
+- **Cluster mode**: run any number of instances behind a load balancer. Token, request and dollar buckets are shared through Redis, and so are runtime keys and revocations. The request path never waits on Redis: a background sync reconciles every 100 ms by default. Budgets survive restarts, and if Redis goes away each instance keeps enforcing its local view.
 - **Adaptive capacity**: AIMD concurrency limits per pool that back off on 429/529s and timeouts, and request hedging for the interactive class.
 
 Design background: [concept doc](https://claude.ai/artifact/Prv5oqc5zgXmMvQnx76LDw).
@@ -103,15 +104,30 @@ See [`kaproxy.example.yaml`](kaproxy.example.yaml). The main pieces are:
 - `tenants[]` and `tenants[].apps[]`: `limits` (`tokens_per_min`, `requests_per_min`, `max_concurrency`, `usd_per_day`, `usd_per_month`). Apps also have `class`, `allow_models`, `end_user_limits`, `policy`, `auth` (`{type: jwt, issuer, audience, jwks_url | hs256_secret_env, user_claim}` or `{type: mtls, subjects}`) and `keys` (`sha256`, or `key` / `key_env` for development; optional `expires_at` and `allow_models`).
 - `admin`: `keys` and `key_store`.
 - `cache`: `max_bytes` (default 256 MiB, LRU-evicted) and `max_entry_bytes` (default 4 MiB). This is fixed at startup, and entries survive reloads.
+- `cluster`: `redis_url` (or `redis_url_env`; `rediss://` for TLS), `prefix`, `sync_interval_ms` (default 100) and `idle_after_s` (default 120; limiters unused that long are not synced). Read at startup.
 - `telemetry`: `otlp_endpoint` (an OTLP/HTTP collector such as `http://otel-collector:4318`; the standard `OTEL_EXPORTER_OTLP_*` variables also work), `service_name`, and `sample_ratio`. A sampled `traceparent` from the client is always kept. Spans carry `gen_ai.*` attributes plus tenant, app, class, target, queue time, cache result and outcome. Prompts and completions are never recorded.
 - `tls`: `cert`, `key`, and optional `client_ca` to accept client certificates. Clients without a certificate can still use keys or JWTs.
 
 CEL rules see `request` (`model`, `max_tokens`, `stream`, `tools`, `bytes`, `messages`, `user`) and `principal` (`tenant`, `app`, `key`, `class`, `end_user`, `via`). For example: `principal.class == 'batch' || request.max_tokens <= 4096`.
 - `qos.classes`: `weight` and `max_queue_ms` per class.
 
+## Cluster mode
+
+```yaml
+cluster:
+  redis_url_env: KAPROXY_REDIS_URL
+  sync_interval_ms: 100
+```
+
+Each instance admits requests against its local buckets, so Redis is never on the request path. Every sync interval, one pipelined round trip per instance sends the net charge of each active limiter to Redis. A Lua script there applies the charge to a shared token bucket, refilled by Redis server time, and returns the shared level, which the instance adopts. Charges made while the sync is in flight are kept. If a sync fails, the charges are queued for the next one.
+
+Runtime keys and revocations made through the admin API are written to a Redis hash and set with a version counter. Every instance reloads its key store when the version changes. The first instance to connect seeds Redis from its local `admin.key_store` file.
+
+Use a Redis that persists to disk (AOF or RDB) if monthly budgets must survive a Redis restart.
+
 ## Metrics
 
-`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`.
+`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`, `kaproxy_cluster_sync_seconds`, `kaproxy_cluster_sync_errors_total`.
 
 ## Defaults chosen for the concept doc's open questions
 
@@ -141,14 +157,15 @@ These were picked so the work could start. Each is easy to revisit.
 | Dollar budgets, degradation ladder, adaptive (AIMD) limits, hedging (phase 2) | Done |
 | JWT/OIDC, mTLS (incl. SPIFFE IDs), CEL policies, key expiry and scopes, end-user limits, admin API (phase 2/3) | Done |
 | Gemini, Azure OpenAI, Bedrock providers; Gemini client API; embeddings/Responses/count_tokens passthrough (phase 3) | Done. Vertex AI (OAuth service accounts) is not built yet. |
-| Redis-backed cluster, MCP/A2A, realtime (phase 3) | Not built |
+| Redis-backed cluster: shared buckets, budgets and runtime keys (phase 3) | Done. Concurrency caps, circuit breakers and the response cache stay per instance. |
+| MCP/A2A, realtime (phase 3) | Not built |
 
 Known limitations:
 
 - Passthrough parses and re-serialises the JSON body to rewrite `model`. A lazy byte-level rewrite would save some microseconds.
 - Token estimation is a byte heuristic. There is no tokenizer yet.
-- A config reload resets buckets and balancer stats.
-- All state lives in one process; there is no clustering yet.
+- Without cluster mode, a config reload or restart resets buckets (dollar budgets included) and balancer stats. In cluster mode buckets live in Redis and survive both.
+- Cluster-wide limits can be overshot by up to one sync interval of traffic from the other instances.
 - Fields with no equivalent on the other side (for example `response_format`, `top_k`, Anthropic server tools, and reasoning without a signature) are dropped when translating between families and logged at debug level.
 
 ## Development
