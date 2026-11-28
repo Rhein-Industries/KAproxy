@@ -5,6 +5,7 @@ pub mod admin;
 pub mod auth;
 pub mod aws;
 pub mod cache;
+pub mod cluster;
 pub mod config;
 pub mod ir;
 pub mod lb;

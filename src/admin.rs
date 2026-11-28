@@ -108,6 +108,7 @@ async fn status(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response 
         "apps": apps,
         "end_users_tracked": rt.end_user_limiters.len(),
         "cache": { "entries": cache_entries, "bytes": cache_bytes },
+        "cluster": s.cluster.get().map(|c| c.json()),
     }))
     .into_response()
 }

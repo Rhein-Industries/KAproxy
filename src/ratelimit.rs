@@ -14,7 +14,15 @@ use crate::config::Limits;
 pub struct Bucket {
     capacity: f64,
     refill_per_sec: f64,
-    state: Mutex<(f64, Instant)>,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    level: f64,
+    last: Instant,
+    /// Net charge since the last cluster sync (refunds are negative).
+    pending: f64,
 }
 
 impl Bucket {
@@ -27,42 +35,73 @@ impl Bucket {
         Self {
             capacity,
             refill_per_sec: capacity / period_secs,
-            state: Mutex::new((capacity, Instant::now())),
+            state: Mutex::new(State {
+                level: capacity,
+                last: Instant::now(),
+                pending: 0.0,
+            }),
         }
     }
 
-    fn refill(&self, s: &mut (f64, Instant), now: Instant) {
-        let dt = now.saturating_duration_since(s.1).as_secs_f64();
-        s.0 = (s.0 + dt * self.refill_per_sec).min(self.capacity);
-        s.1 = now;
+    fn refill(&self, s: &mut State, now: Instant) {
+        let dt = now.saturating_duration_since(s.last).as_secs_f64();
+        s.level = (s.level + dt * self.refill_per_sec).min(self.capacity);
+        s.last = now;
+    }
+
+    pub fn capacity(&self) -> f64 {
+        self.capacity
+    }
+
+    pub fn refill_per_sec(&self) -> f64 {
+        self.refill_per_sec
+    }
+
+    /// Cluster sync, step 1: take the net local charge since the last sync.
+    pub fn take_pending(&self) -> f64 {
+        std::mem::take(&mut self.state.lock().pending)
+    }
+
+    /// Cluster sync, step 2: adopt the cluster-wide level, keeping charges made locally while
+    /// the sync was in flight.
+    pub fn set_shared_level(&self, level: f64) {
+        let mut s = self.state.lock();
+        s.level = (level - s.pending).min(self.capacity);
+        s.last = Instant::now();
+    }
+
+    /// Put back a charge whose sync failed, so it is sent next time.
+    pub fn restore_pending(&self, d: f64) {
+        self.state.lock().pending += d;
     }
 
     /// Time until `n` can be taken, or zero if it can be taken now. A request larger than the
     /// whole bucket is admitted once the bucket is full (it then runs into debt).
-    fn wait_for(&self, s: &(f64, Instant), n: f64, allow_oversize: bool) -> Duration {
+    fn wait_for(&self, s: &State, n: f64, allow_oversize: bool) -> Duration {
         let need = if allow_oversize {
             n.min(self.capacity)
         } else {
             n
         };
-        if s.0 >= need {
+        if s.level >= need {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64(((need - s.0) / self.refill_per_sec).min(1e9))
+            Duration::from_secs_f64(((need - s.level) / self.refill_per_sec).min(1e9))
         }
     }
 
     pub fn available(&self) -> f64 {
         let mut s = self.state.lock();
         self.refill(&mut s, Instant::now());
-        s.0
+        s.level
     }
 
     /// Positive `delta` charges more, negative refunds.
     pub fn adjust(&self, delta: f64) {
         let mut s = self.state.lock();
         self.refill(&mut s, Instant::now());
-        s.0 = (s.0 - delta).min(self.capacity);
+        s.level = (s.level - delta).min(self.capacity);
+        s.pending += delta;
     }
 }
 
@@ -75,6 +114,17 @@ pub struct Limiter {
     pub usd_month: Option<Bucket>,
     pub max_concurrency: Option<u32>,
     pub inflight: AtomicU32,
+    /// Seconds since `EPOCH` of the last admission, so cluster sync can skip idle limiters.
+    pub last_used: std::sync::atomic::AtomicU64,
+    /// Whether cluster sync has loaded this limiter's shared state at least once.
+    pub synced: std::sync::atomic::AtomicBool,
+}
+
+static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+/// Coarse monotonic seconds, for idle tracking.
+pub fn now_secs() -> u64 {
+    EPOCH.elapsed().as_secs()
 }
 
 impl Limiter {
@@ -86,6 +136,8 @@ impl Limiter {
             usd_month: l.usd_per_month.map(|b| Bucket::new(b, 30.0 * 86_400.0)),
             max_concurrency: l.max_concurrency,
             inflight: AtomicU32::new(0),
+            last_used: Default::default(),
+            synced: Default::default(),
         }
     }
 
@@ -94,6 +146,18 @@ impl Limiter {
     }
 
     /// Remaining dollar headroom (smallest of the budgets), if any budget is set.
+    /// Every bucket with a short stable name, for cluster sync.
+    pub fn buckets(&self) -> impl Iterator<Item = (&'static str, &Bucket)> {
+        [
+            ("tok", self.tokens.as_ref()),
+            ("req", self.requests.as_ref()),
+            ("usd_d", self.usd_day.as_ref()),
+            ("usd_m", self.usd_month.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(n, b)| b.map(|b| (n, b)))
+    }
+
     pub fn usd_available(&self) -> Option<f64> {
         self.usd_buckets().map(Bucket::available).reduce(f64::min)
     }
@@ -197,6 +261,12 @@ pub fn try_admit(limiters: &[Arc<Limiter>], cost: Cost) -> Result<Admission, Rej
         }
     }
     let mut guards: Vec<_> = buckets.iter().map(|(b, _, _)| b.state.lock()).collect();
+    let t = now_secs();
+    for l in limiters {
+        if l.last_used.load(Ordering::Relaxed) != t {
+            l.last_used.store(t, Ordering::Relaxed);
+        }
+    }
     let mut rate_wait = Duration::ZERO;
     let mut budget_wait = Duration::ZERO;
     for ((b, n, budget), g) in buckets.iter().zip(guards.iter_mut()) {
@@ -220,7 +290,8 @@ pub fn try_admit(limiters: &[Arc<Limiter>], cost: Cost) -> Result<Admission, Rej
         });
     }
     for ((_, n, _), g) in buckets.iter().zip(guards.iter_mut()) {
-        g.0 -= n;
+        g.level -= n;
+        g.pending += n;
     }
     drop(guards);
     Ok(Admission {
@@ -369,5 +440,18 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn cluster_sync_keeps_inflight_charges() {
+        let b = Bucket::per_minute(100);
+        b.adjust(30.0);
+        assert_eq!(b.take_pending(), 30.0);
+        b.adjust(5.0); // charged while the sync is in flight
+        b.set_shared_level(50.0); // cluster says 50 left after our 30
+        assert!((b.available() - 45.0).abs() < 0.1);
+        assert_eq!(b.take_pending(), 5.0);
+        b.restore_pending(5.0);
+        assert_eq!(b.take_pending(), 5.0);
     }
 }
