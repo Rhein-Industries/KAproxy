@@ -338,7 +338,21 @@ pub struct AppMcp {
     /// Tool globs that are always refused; checked before `allow_tools`.
     #[serde(default)]
     pub deny_tools: Vec<String>,
-    /// Tool calls per minute for this app, across all MCP servers.
+    /// Prompt globs, as the app sees them (`server__prompt`). Empty means all prompts.
+    #[serde(default)]
+    pub allow_prompts: Vec<String>,
+    /// Prompt globs that are always refused; checked before `allow_prompts`.
+    #[serde(default)]
+    pub deny_prompts: Vec<String>,
+    /// Resource globs over `server__<original upstream URI>` (e.g. `docs__file:///public/*`),
+    /// also applied to resource templates' `uriTemplate`. Empty means all resources.
+    #[serde(default)]
+    pub allow_resources: Vec<String>,
+    /// Resource globs that are always refused; checked before `allow_resources`.
+    #[serde(default)]
+    pub deny_resources: Vec<String>,
+    /// Tool calls, `prompts/get` and `resources/read` per minute for this app, across all
+    /// MCP servers.
     pub calls_per_min: Option<u64>,
 }
 

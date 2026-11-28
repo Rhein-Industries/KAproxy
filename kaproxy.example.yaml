@@ -78,6 +78,14 @@ tenants:
           deny_tools: [shell]
           rules:
             - { expr: "request.messages <= 200", message: "conversation too long" }
+        mcp:                          # POST /mcp access; globs are server__name (tools, prompts)
+          servers: [docs]             # or ["*"]
+          deny_tools: ["*__delete_*"]
+          # allow_prompts: ["docs__*"]
+          deny_prompts: ["*__admin_*"]
+          # resources match server__<original uri>; read with kaproxy://docs/<original uri>
+          deny_resources: ["docs__file:///internal/*"]
+          calls_per_min: 120          # tools/call + prompts/get + resources/read
       - id: web-frontend
         class: interactive
         auth:
@@ -118,7 +126,7 @@ telemetry:                      # OTLP/HTTP traces; omit to disable (OTEL_EXPORT
 #   prefix: kaproxy
 #   sync_interval_ms: 100
 
-mcp_servers:                    # aggregated behind POST /mcp as server__tool
+mcp_servers:                    # aggregated behind POST /mcp: tools/prompts as server__name, resources as kaproxy://server/uri
   docs: { url: "http://docs-mcp:8000/mcp" }
   # github: { url: "https://mcp.example.com/mcp", token_env: GITHUB_MCP_TOKEN }
 
