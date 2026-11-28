@@ -56,8 +56,33 @@ tenants:
         keys:
           # generate with: kaproxy gen-key
           - { id: support-bot-1, sha256: 3f1f2d0c0b7d1f1b8b6f4d6e0a9c2e8b1d3a5c7e9f0b2d4f6a8c0e2a4c6e8f0a }
+        policy:
+          max_tokens: 4096
+          deny_tools: [shell]
+          rules:
+            - { expr: "request.messages <= 200", message: "conversation too long" }
+      - id: web-frontend
+        class: interactive
+        auth:
+          - { type: jwt, issuer: "https://login.acme.example", audience: kaproxy, jwks_url: "https://login.acme.example/.well-known/jwks.json", user_claim: email }
+        end_user_limits: { tokens_per_min: 20000, requests_per_min: 30 }
+        allow_models: [chat-default]
+      - id: batch-workers
+        class: batch
+        auth:
+          - { type: mtls, subjects: ["spiffe://acme.example/ns/jobs/sa/worker"] }
       - id: nightly-etl
         class: batch
         limits: { tokens_per_min: 1000000 }
         keys:
           - { id: etl-1, key_env: KAPROXY_ETL_KEY }
+
+admin:
+  keys:
+    - { id: ops, key_env: KAPROXY_ADMIN_KEY }
+  key_store: /var/lib/kaproxy/keys.json
+
+# tls:
+#   cert: /etc/kaproxy/tls.crt
+#   key: /etc/kaproxy/tls.key
+#   client_ca: /etc/kaproxy/clients-ca.pem   # enables mTLS identities

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use kaproxy::auth::KeyStore;
 use kaproxy::config::Config;
 use kaproxy::runtime::Runtime;
 use kaproxy::server::{AppState, router};
@@ -70,20 +71,30 @@ async fn main() -> Result<()> {
 async fn serve(path: PathBuf) -> Result<()> {
     let cfg = Config::load(&path)?;
     let listen = cfg.listen.clone();
-    let state = AppState::new(Runtime::build(&cfg)?);
-    spawn_reload(state.clone(), path);
+    let keys = KeyStore::open(cfg.admin.key_store.clone().map(PathBuf::from))?;
+    let state = AppState::with(Runtime::build(&cfg)?, keys, Some(path));
+    spawn_reload(state.clone());
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
-    tracing::info!(%listen, "kaproxy listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    match &cfg.tls {
+        Some(t) => {
+            let tls = kaproxy::tls::server_config(t)?;
+            tracing::info!(%listen, mtls = t.client_ca.is_some(), "kaproxy listening (https)");
+            kaproxy::tls::serve(listener, router(state), tls, shutdown()).await?;
+        }
+        None => {
+            tracing::info!(%listen, "kaproxy listening");
+            axum::serve(listener, router(state))
+                .with_graceful_shutdown(shutdown())
+                .await?;
+        }
+    }
     Ok(())
 }
 
 /// Reload config on SIGHUP. In-flight requests keep the runtime they started with.
-fn spawn_reload(state: Arc<AppState>, path: PathBuf) {
+fn spawn_reload(state: Arc<AppState>) {
     #[cfg(unix)]
     tokio::spawn(async move {
         let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
@@ -91,15 +102,11 @@ fn spawn_reload(state: Arc<AppState>, path: PathBuf) {
             Err(e) => return tracing::error!(error = %e, "cannot install SIGHUP handler"),
         };
         while hup.recv().await.is_some() {
-            match Config::load(&path).and_then(|c| Runtime::build(&c)) {
-                Ok(rt) => {
-                    state.runtime.store(Arc::new(rt));
-                    tracing::info!(path = %path.display(), "config reloaded");
-                }
-                Err(e) => tracing::error!(
+            if let Err(e) = kaproxy::server::reload(&state) {
+                tracing::error!(
                     error = format!("{e:#}"),
                     "config reload failed; keeping previous config"
-                ),
+                );
             }
         }
     });

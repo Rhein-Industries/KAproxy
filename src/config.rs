@@ -21,6 +21,30 @@ pub struct Config {
     pub models: BTreeMap<String, ModelConfig>,
     #[serde(default)]
     pub qos: QosConfig,
+    #[serde(default)]
+    pub admin: AdminConfig,
+    /// Serve HTTPS (and optionally require or accept client certificates).
+    pub tls: Option<TlsConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Keys allowed to call `/admin/*`. Same shape as app keys.
+    #[serde(default)]
+    pub keys: Vec<KeyConfig>,
+    /// JSON file where keys created and revoked through the admin API are persisted (hashes only).
+    pub key_store: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    pub cert: String,
+    pub key: String,
+    /// CA bundle for client certificates. When set, clients may present a certificate, and apps
+    /// with `auth: [{ type: mtls }]` match on it. Clients without one can still use API keys.
+    pub client_ca: Option<String>,
 }
 
 fn default_listen() -> String {
@@ -120,6 +144,58 @@ pub struct AppConfig {
     pub allow_models: Vec<String>,
     #[serde(default)]
     pub keys: Vec<KeyConfig>,
+    /// Non-key credentials: JWT/OIDC and mTLS client certificates.
+    #[serde(default)]
+    pub auth: Vec<AuthMethod>,
+    #[serde(default)]
+    pub policy: Policy,
+    /// Limits applied per end user (from `x-kaproxy-user`, the JWT `user_claim`, or the body's `user`).
+    pub end_user_limits: Option<Limits>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AuthMethod {
+    Jwt {
+        issuer: String,
+        audience: Option<String>,
+        /// Fetch RS/ES/EdDSA keys from this JWKS URL (cached, refreshed on unknown `kid`).
+        jwks_url: Option<String>,
+        /// Or verify HS256 tokens with a shared secret from this environment variable.
+        hs256_secret_env: Option<String>,
+        /// Claim that names the end user. Defaults to `sub`.
+        user_claim: Option<String>,
+    },
+    Mtls {
+        /// Accepted identities: SAN URIs (SPIFFE IDs), SAN DNS names, or `CN=<common name>`.
+        subjects: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// Cap on requested output tokens.
+    pub max_tokens: Option<u64>,
+    pub max_request_bytes: Option<usize>,
+    /// Requests may only declare these tools (empty = any).
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    /// Require `stream: true` or `false`.
+    pub stream: Option<bool>,
+    /// CEL expressions that must evaluate to true. Variables: `request` (model, max_tokens,
+    /// stream, tools, bytes, messages, user) and `principal` (tenant, app, key, class, end_user, via).
+    #[serde(default)]
+    pub rules: Vec<PolicyRule>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRule {
+    pub expr: String,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,6 +210,11 @@ pub struct KeyConfig {
     pub key_env: Option<String>,
     #[serde(default)]
     pub disabled: bool,
+    /// RFC 3339 time after which the key stops working.
+    pub expires_at: Option<String>,
+    /// Narrow the app's `allow_models` for this key.
+    #[serde(default)]
+    pub allow_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -373,7 +454,32 @@ impl Config {
                         bail!("app `{}/{}` allows unknown model `{m}`", t.id, a.id);
                     }
                 }
+                for m in &a.auth {
+                    if let AuthMethod::Jwt {
+                        jwks_url,
+                        hs256_secret_env,
+                        issuer,
+                        ..
+                    } = m
+                        && jwks_url.is_some() == hs256_secret_env.is_some() {
+                            bail!(
+                                "app `{}/{}`: jwt auth for `{issuer}` needs exactly one of jwks_url, hs256_secret_env",
+                                t.id,
+                                a.id
+                            );
+                        }
+                }
                 for k in &a.keys {
+                    if let Some(e) = &k.expires_at {
+                        humantime::parse_rfc3339_weak(e).with_context(|| {
+                            format!("key `{}`: expires_at `{e}` is not RFC 3339", k.id)
+                        })?;
+                    }
+                    for m in &k.allow_models {
+                        if !self.models.contains_key(m) {
+                            bail!("key `{}` allows unknown model `{m}`", k.id);
+                        }
+                    }
                     let n = [k.sha256.is_some(), k.key.is_some(), k.key_env.is_some()]
                         .iter()
                         .filter(|b| **b)

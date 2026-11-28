@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use axum::Extension;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -20,10 +21,11 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use serde_json::{Value, json};
 
 use crate::adapters::{self, StreamDecoder, StreamEncoder};
-use crate::auth::Principal;
+use crate::auth::{AuthError, JwksCache, KeyStore, PeerIdentity, Principal};
 use crate::config::{Class, DegradeOn, Strategy};
 use crate::ir::{Family, Request, StreamEvent, Usage};
 use crate::lb::{self, InflightGuard, Target};
+use crate::policy::RequestFacts;
 use crate::qos::Permit;
 use crate::ratelimit::{self, Admission, Cost, Rejection};
 use crate::runtime::Runtime;
@@ -32,15 +34,57 @@ use crate::sse::{SseEvent, SseParser, frame};
 pub struct AppState {
     pub runtime: ArcSwap<Runtime>,
     pub metrics: Option<PrometheusHandle>,
+    /// Keys created or revoked at runtime; survives reloads.
+    pub keys: KeyStore,
+    pub jwks: JwksCache,
+    /// Config file, for `POST /admin/reload`.
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 impl AppState {
     pub fn new(rt: Runtime) -> Arc<Self> {
+        Self::with(rt, KeyStore::default(), None)
+    }
+
+    pub fn with(rt: Runtime, keys: KeyStore, config_path: Option<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             runtime: ArcSwap::from_pointee(rt),
             metrics: crate::metrics::install(),
+            keys,
+            jwks: JwksCache::default(),
+            config_path,
         })
     }
+
+    pub async fn authenticate(
+        &self,
+        rt: &Runtime,
+        headers: &HeaderMap,
+        peer: Option<&PeerIdentity>,
+    ) -> Result<Principal, GwError> {
+        rt.auth
+            .authenticate(headers, peer, &self.keys, &self.jwks)
+            .await
+            .map_err(|e| {
+                let msg = match e {
+                    AuthError::Missing => "missing API key or credentials".to_string(),
+                    AuthError::Invalid(m) => m,
+                };
+                GwError::new(StatusCode::UNAUTHORIZED, "authentication_error", msg)
+            })
+    }
+}
+
+/// Re-read the config file and swap the runtime atomically. In-flight requests keep the
+/// runtime they started with.
+pub fn reload(s: &AppState) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let path = s.config_path.as_ref().context("no config file to reload")?;
+    let cfg = crate::config::Config::load(path)?;
+    let rt = Runtime::build(&cfg)?;
+    s.runtime.store(Arc::new(rt));
+    tracing::info!(path = %path.display(), "config reloaded");
+    Ok(())
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -51,20 +95,29 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(models))
         .route("/healthz", get(|| async { "ok" }))
         .route("/metrics", get(metrics_handler))
+        .merge(crate::admin::routes())
         .layer(DefaultBodyLimit::max(limit))
         .with_state(state)
 }
 
+type Peer = Option<Extension<PeerIdentity>>;
+
 async fn chat_completions(
     State(s): State<Arc<AppState>>,
+    peer: Peer,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(s, Family::Openai, headers, body).await
+    handle(s, Family::Openai, peer.map(|p| p.0), headers, body).await
 }
 
-async fn messages(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    handle(s, Family::Anthropic, headers, body).await
+async fn messages(
+    State(s): State<Arc<AppState>>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(s, Family::Anthropic, peer.map(|p| p.0), headers, body).await
 }
 
 async fn metrics_handler(State(s): State<Arc<AppState>>) -> Response {
@@ -76,7 +129,7 @@ async fn metrics_handler(State(s): State<Arc<AppState>>) -> Response {
 
 /// Model catalog filtered by the caller's permissions. Anthropic-shaped when the
 /// client sends `anthropic-version`, OpenAI-shaped otherwise.
-async fn models(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn models(State(s): State<Arc<AppState>>, peer: Peer, headers: HeaderMap) -> Response {
     let rt = s.runtime.load_full();
     let anthropic = headers.contains_key("anthropic-version");
     let family = if anthropic {
@@ -84,13 +137,12 @@ async fn models(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response 
     } else {
         Family::Openai
     };
-    let Some(p) = rt.auth.authenticate(&headers) else {
-        return GwError::new(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "invalid or missing API key",
-        )
-        .into_response(family);
+    let p = match s
+        .authenticate(&rt, &headers, peer.as_ref().map(|p| &p.0))
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => return e.into_response(family),
     };
     let ids: Vec<&String> = rt.pools.keys().filter(|m| p.allows(m)).collect();
     if anthropic {
@@ -169,8 +221,14 @@ fn kind_for_status(s: StatusCode) -> &'static str {
     }
 }
 
-async fn handle(s: Arc<AppState>, family: Family, headers: HeaderMap, body: Bytes) -> Response {
-    match pipeline(s, family, headers, body).await {
+async fn handle(
+    s: Arc<AppState>,
+    family: Family,
+    peer: Option<PeerIdentity>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match pipeline(s, family, peer, headers, body).await {
         Ok(r) => r,
         Err(e) => e.into_response(family),
     }
@@ -205,8 +263,8 @@ impl Drop for Settle {
         self.admission.settle(actual);
         let p = &self.principal;
         let labels = [
-            ("tenant", p.tenant.clone()),
-            ("app", p.app.clone()),
+            ("tenant", p.tenant.to_string()),
+            ("app", p.app.to_string()),
             ("model", self.alias.clone()),
             ("class", self.class.as_str().to_string()),
         ];
@@ -273,6 +331,7 @@ enum AttemptError {
 async fn pipeline(
     s: Arc<AppState>,
     family: Family,
+    peer: Option<PeerIdentity>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, GwError> {
@@ -280,13 +339,7 @@ async fn pipeline(
     let rt = s.runtime.load_full();
 
     // 1. Authenticate.
-    let principal = rt.auth.authenticate(&headers).ok_or_else(|| {
-        GwError::new(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "invalid or missing API key",
-        )
-    })?;
+    let mut principal = s.authenticate(&rt, &headers, peer.as_ref()).await?;
 
     // 2. Parse what routing needs; keep the full value for passthrough.
     let body_v: Value = serde_json::from_slice(&body).map_err(|e| {
@@ -323,6 +376,25 @@ async fn pipeline(
             ),
         ));
     }
+    // 3b. Per-app policy (declarative limits and CEL rules), and end user from the body.
+    if !principal.policy.is_empty() {
+        let facts = RequestFacts::from_body(&body_v, body.len());
+        if let Err(m) = principal.policy.check(&principal, &facts) {
+            counter!("kaproxy_policy_denied_total", "app" => principal.app_key.to_string())
+                .increment(1);
+            return Err(GwError::new(StatusCode::FORBIDDEN, "permission_error", m));
+        }
+        if principal.end_user.is_none() {
+            principal.end_user = facts.user.map(Arc::from);
+        }
+    } else if principal.end_user.is_none() && rt.end_user_limits.contains_key(&principal.app_key) {
+        principal.end_user = body_v
+            .get("user")
+            .or_else(|| body_v.get("metadata").and_then(|m| m.get("user_id")))
+            .and_then(Value::as_str)
+            .map(Arc::from);
+    }
+    let principal = Arc::new(principal);
     let pool = rt.pools.get(&alias).ok_or_else(|| {
         GwError::new(
             StatusCode::NOT_FOUND,
