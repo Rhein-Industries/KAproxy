@@ -37,13 +37,21 @@ models:
     hedge_after_ms: 1500        # interactive only: race a second target if the first is slow
     degrade_to: chat-cheap      # when over dollar budget or saturated
     degrade_on: [budget, saturated]
-    cache: { ttl: 10m, scope: tenant }  # exact-match responses; clients opt out with x-kaproxy-cache: bypass
+    cache:
+      ttl: 10m
+      scope: tenant             # exact-match responses; clients opt out with x-kaproxy-cache: bypass
+      semantic:                 # opt-in: on an exact miss, serve a cached answer to a reworded prompt
+        embedding_model: embed  # an alias serving /v1/embeddings
+        threshold: 0.95         # minimum cosine similarity
     targets:
       - { provider: anthropic, model: claude-sonnet-5-5, weight: 3, price: { input_per_mtok: 3, output_per_mtok: 15 } }
       - { provider: openai, model: gpt-5.5-mini, tier: 1, price: { input_per_mtok: 0.25, output_per_mtok: 2 } }   # fallback tier
   chat-cheap:
     targets:
       - { provider: openai, model: gpt-5.5-nano, price: { input_per_mtok: 0.05, output_per_mtok: 0.4 } }
+  embed:
+    targets:
+      - { provider: openai, model: text-embedding-3-small }
   voice:                        # realtime sessions: GET /v1/realtime?model=voice
     max_inflight: 50            # each open session holds one slot; extra sessions queue by class
     targets:
@@ -115,6 +123,9 @@ admin:
 cache:
   max_bytes: 268435456          # 256 MiB of cached bodies, LRU-evicted
   max_entry_bytes: 4194304
+  semantic:
+    max_bytes: 67108864         # 64 MiB of int8 vectors
+    # redis: {}                 # share semantic entries between instances (uses cluster.redis_url)
 
 telemetry:                      # OTLP/HTTP traces; omit to disable (OTEL_EXPORTER_OTLP_ENDPOINT also enables it)
   otlp_endpoint: http://otel-collector:4318

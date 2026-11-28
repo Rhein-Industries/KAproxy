@@ -46,6 +46,8 @@ pub struct AppState {
     pub config_path: Option<std::path::PathBuf>,
     /// Response cache; survives reloads (its size is fixed at startup).
     pub cache: Arc<ResponseCache>,
+    /// Semantic index over cached responses; survives reloads.
+    pub semantic: Arc<crate::semantic::Semantic>,
     /// Cluster link health, when cluster mode is on.
     pub cluster: std::sync::OnceLock<Arc<crate::cluster::Status>>,
 }
@@ -58,6 +60,7 @@ impl AppState {
     pub fn with(rt: Runtime, keys: KeyStore, config_path: Option<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             cache: Arc::new(ResponseCache::new(&rt.cache_store)),
+            semantic: Arc::new(crate::semantic::Semantic::new(&rt.cache_store.semantic)),
             cluster: Default::default(),
             runtime: ArcSwap::from_pointee(rt),
             metrics: crate::metrics::install(),
@@ -473,15 +476,28 @@ fn cache_hit(
     class: Class,
     start: Instant,
     span: &tracing::Span,
+    similarity: Option<f32>,
 ) -> Response {
-    counter!("kaproxy_cache_total", "model" => alias.to_string(), "result" => "hit").increment(1);
+    let result = if similarity.is_some() {
+        "semantic_hit"
+    } else {
+        "hit"
+    };
+    counter!("kaproxy_cache_total", "model" => alias.to_string(), "result" => result).increment(1);
     counter!(
         "kaproxy_requests_total",
         "tenant" => p.tenant.to_string(), "app" => p.app.to_string(), "model" => alias.to_string(),
         "class" => class.as_str(), "outcome" => "cache_hit"
     )
     .increment(1);
-    span.record("kaproxy.cache", "hit");
+    span.record(
+        "kaproxy.cache",
+        if similarity.is_some() {
+            "semantic"
+        } else {
+            "hit"
+        },
+    );
     span.record("kaproxy.outcome", "cache_hit");
     tracing::info!(
         tenant = %p.tenant, app = %p.app, key = %p.key_id, model = %alias, target = %e.target,
@@ -490,9 +506,19 @@ fn cache_hit(
     );
     let mut b = Response::builder()
         .status(StatusCode::OK)
-        .header("x-kaproxy-cache", "hit")
+        .header(
+            "x-kaproxy-cache",
+            if similarity.is_some() {
+                "semantic"
+            } else {
+                "hit"
+            },
+        )
         .header("x-kaproxy-class", class.as_str())
         .header("x-kaproxy-attempts", "0");
+    if let Some(sim) = similarity {
+        b = b.header("x-kaproxy-cache-similarity", format!("{sim:.4}"));
+    }
     if let Ok(v) = HeaderValue::from_str(&e.target) {
         b = b.header("x-kaproxy-target", v);
     }
@@ -631,15 +657,63 @@ async fn pipeline(
                 && let Some(k) = &key
             {
                 if let Some(e) = s.cache.get(k) {
-                    return Ok(cache_hit(&e, &principal, &alias, class, start, &span));
+                    return Ok(cache_hit(&e, &principal, &alias, class, start, &span, None));
                 }
                 counter!("kaproxy_cache_total", "model" => alias.clone(), "result" => "miss")
                     .increment(1);
+            }
+            // 4c. Semantic cache (opt-in): embed the prompt and look for a close enough entry.
+            let mut pending = None;
+            if let Some(sc) = &c.semantic
+                && key.is_some()
+                && op == Op::Chat
+                && let Some((text, part)) = crate::semantic::split(
+                    ResponseCache::scope_id(c, &principal),
+                    sc.embed,
+                    &alias,
+                    family,
+                    &body_v,
+                    sc.max_input_bytes,
+                )
+            {
+                match embed(&rt, sc, &text).await {
+                    Ok(vec) => {
+                        if mode == CacheMode::Use {
+                            if let Some((k, sim)) =
+                                s.semantic.index.lookup(&part, &vec, sc.threshold)
+                                && let Some(e) = s.semantic.resolve(&s.cache, &part, &k).await
+                            {
+                                return Ok(cache_hit(
+                                    &e,
+                                    &principal,
+                                    &alias,
+                                    class,
+                                    start,
+                                    &span,
+                                    Some(sim),
+                                ));
+                            }
+                            counter!("kaproxy_cache_total", "model" => alias.clone(), "result" => "semantic_miss")
+                                .increment(1);
+                        }
+                        pending = Some(crate::semantic::Pending {
+                            sem: s.semantic.clone(),
+                            part,
+                            vec,
+                        });
+                    }
+                    Err(e) => {
+                        counter!("kaproxy_cache_total", "model" => alias.clone(), "result" => "semantic_error")
+                            .increment(1);
+                        tracing::warn!(model = %alias, error = %e, "semantic cache: embedding failed; treating as a miss");
+                    }
+                }
             }
             key.map(|key| cache::Sink {
                 cache: s.cache.clone(),
                 key,
                 ttl: c.ttl,
+                semantic: pending,
             })
         }
         _ => None,
@@ -905,9 +979,9 @@ async fn pipeline(
                 let same = target.provider.family == family;
                 let mut resp = match ok.kind {
                     OkKind::Full { body, usage } => {
-                        if let Some(sink) = cache_sink.take() {
-                            sink.cache
-                                .put(sink.key, body.clone(), false, &target.id, sink.ttl);
+                        if let Some(sink) = cache_sink.take()
+                            && sink.store(body.clone(), false, &target.id)
+                        {
                             counter!("kaproxy_cache_total", "model" => alias.clone(), "result" => "store").increment(1);
                         }
                         settle.usage = usage;
@@ -1009,6 +1083,77 @@ async fn pipeline(
             format!("no upstream available for `{alias}`"),
         ),
     })
+}
+
+/// Embed `text` with the semantic cache's embedding alias, with failover across its targets
+/// and an overall deadline. Returns a unit vector.
+async fn embed(
+    rt: &Runtime,
+    sc: &crate::config::SemanticCache,
+    text: &str,
+) -> Result<Vec<f32>, String> {
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::from_std(started + Duration::from_millis(sc.timeout_ms));
+    let pool = rt
+        .pools
+        .get(&sc.embedding_model)
+        .ok_or_else(|| format!("unknown embedding model `{}`", sc.embedding_model))?;
+    let op = Op::Path("/v1/embeddings");
+    let mut tried: Vec<usize> = (0..pool.targets.len())
+        .filter(|&i| {
+            let p = &pool.targets[i].provider;
+            !p.supports(op) || p.family != Family::Openai
+        })
+        .collect();
+    let excluded = tried.len();
+    let attempts = pool.max_attempts as usize + excluded;
+    let mut last = format!(
+        "`{}` has no OpenAI-compatible embeddings target",
+        sc.embedding_model
+    );
+    let none = HeaderMap::new();
+    while tried.len() < attempts {
+        let Some(idx) = pool.pick(&tried, None) else {
+            break;
+        };
+        tried.push(idx);
+        let target = &pool.targets[idx];
+        let body = json!({"model": target.model, "input": text});
+        let r = tokio::time::timeout_at(
+            deadline,
+            attempt(target, &none, body, true, false, Family::Openai, op),
+        )
+        .await;
+        match r {
+            Err(_) => {
+                last = format!("timed out after {} ms", sc.timeout_ms);
+                break;
+            }
+            Ok(Ok(AttemptOk {
+                kind: OkKind::Full { body, .. },
+                ..
+            })) => {
+                histogram!("kaproxy_semantic_embed_seconds", "model" => sc.embedding_model.clone())
+                    .record(started.elapsed().as_secs_f64());
+                let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                let mut vec: Vec<f32> = v
+                    .pointer("/data/0/embedding")
+                    .and_then(Value::as_array)
+                    .ok_or("embedding response has no data[0].embedding")?
+                    .iter()
+                    .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                    .collect();
+                if !crate::semantic::normalize(&mut vec) {
+                    return Err("embedding is empty or zero".into());
+                }
+                return Ok(vec);
+            }
+            Ok(Ok(_)) => last = "unexpected streamed embedding response".into(),
+            Ok(Err(AttemptError::Retryable(e))) => last = e.message,
+            Ok(Err(AttemptError::Fatal(e))) => return Err(e.message),
+        }
+    }
+    Err(last)
 }
 
 /// Everything needed to build an upstream body for any target.
@@ -1633,7 +1778,7 @@ fn stream_body(
         if !failed && !st.saw_error
             && let (Some(sink), Some(k)) = (cache_sink, kept)
         {
-            sink.cache.put(sink.key, Bytes::from(k), true, &target.id, sink.ttl);
+            sink.store(Bytes::from(k), true, &target.id);
             counter!("kaproxy_cache_total", "model" => settle.alias.clone(), "result" => "store").increment(1);
         }
         settle.usage = st.usage;
