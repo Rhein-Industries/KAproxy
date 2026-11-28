@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use crate::auth::{Authenticator, Principal};
 use crate::config::{Class, Config, Defaults, QosConfig};
 use crate::ir::Family;
-use crate::lb::{Pool, Provider, Target};
+use crate::lb::{AdaptiveLimit, Pool, Provider, Target};
 use crate::qos::Scheduler;
 use crate::ratelimit::Limiter;
 
@@ -73,12 +73,15 @@ impl Runtime {
                 .targets
                 .iter()
                 .map(|t| {
-                    Arc::new(Target::new(
-                        providers[&t.provider].clone(),
-                        t.model.clone(),
-                        t.weight,
-                        t.tier,
-                    ))
+                    Arc::new(
+                        Target::new(
+                            providers[&t.provider].clone(),
+                            t.model.clone(),
+                            t.weight,
+                            t.tier,
+                        )
+                        .with_price(t.price),
+                    )
                 })
                 .collect();
             pools.insert(
@@ -89,6 +92,12 @@ impl Runtime {
                     max_attempts: m.max_attempts.max(1),
                     targets,
                     scheduler: m.max_inflight.map(|n| Scheduler::new(n, weights)),
+                    degrade_to: m.degrade_to.clone(),
+                    degrade_on: m.degrade_on.clone(),
+                    adaptive: m
+                        .adaptive
+                        .map(|a| AdaptiveLimit::new(a.min, a.max, m.max_inflight.unwrap_or(a.max))),
+                    hedge_after: m.hedge_after_ms.map(std::time::Duration::from_millis),
                 },
             );
         }

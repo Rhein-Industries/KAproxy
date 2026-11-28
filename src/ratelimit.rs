@@ -19,11 +19,15 @@ pub struct Bucket {
 
 impl Bucket {
     pub fn per_minute(n: u64) -> Self {
-        let cap = n as f64;
+        Self::new(n as f64, 60.0)
+    }
+
+    /// A bucket holding `capacity` that refills fully over `period_secs`.
+    pub fn new(capacity: f64, period_secs: f64) -> Self {
         Self {
-            capacity: cap,
-            refill_per_sec: cap / 60.0,
-            state: Mutex::new((cap, Instant::now())),
+            capacity,
+            refill_per_sec: capacity / period_secs,
+            state: Mutex::new((capacity, Instant::now())),
         }
     }
 
@@ -35,12 +39,16 @@ impl Bucket {
 
     /// Time until `n` can be taken, or zero if it can be taken now. A request larger than the
     /// whole bucket is admitted once the bucket is full (it then runs into debt).
-    fn wait_for(&self, s: &(f64, Instant), n: f64) -> Duration {
-        let need = n.min(self.capacity);
+    fn wait_for(&self, s: &(f64, Instant), n: f64, allow_oversize: bool) -> Duration {
+        let need = if allow_oversize {
+            n.min(self.capacity)
+        } else {
+            n
+        };
         if s.0 >= need {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64((need - s.0) / self.refill_per_sec)
+            Duration::from_secs_f64(((need - s.0) / self.refill_per_sec).min(1e9))
         }
     }
 
@@ -62,6 +70,9 @@ impl Bucket {
 pub struct Limiter {
     pub tokens: Option<Bucket>,
     pub requests: Option<Bucket>,
+    /// Rolling dollar budgets.
+    pub usd_day: Option<Bucket>,
+    pub usd_month: Option<Bucket>,
     pub max_concurrency: Option<u32>,
     pub inflight: AtomicU32,
 }
@@ -71,42 +82,68 @@ impl Limiter {
         Self {
             tokens: l.tokens_per_min.map(Bucket::per_minute),
             requests: l.requests_per_min.map(Bucket::per_minute),
+            usd_day: l.usd_per_day.map(|b| Bucket::new(b, 86_400.0)),
+            usd_month: l.usd_per_month.map(|b| Bucket::new(b, 30.0 * 86_400.0)),
             max_concurrency: l.max_concurrency,
             inflight: AtomicU32::new(0),
         }
     }
+
+    fn usd_buckets(&self) -> impl Iterator<Item = &Bucket> {
+        self.usd_day.iter().chain(self.usd_month.iter())
+    }
+
+    /// Remaining dollar headroom (smallest of the budgets), if any budget is set.
+    pub fn usd_available(&self) -> Option<f64> {
+        self.usd_buckets().map(Bucket::available).reduce(f64::min)
+    }
+}
+
+/// What a request is charged at admission and settles to afterwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Cost {
+    pub tokens: u64,
+    pub usd: f64,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Rejection {
-    /// Rate limited; retry after the given duration.
+    /// Token or request rate limited; retry after the given duration.
     Rate(Duration),
+    /// Dollar budget exhausted; it refills after roughly the given duration.
+    Budget(Duration),
     /// Too many concurrent requests.
     Concurrency,
 }
 
-/// Holds concurrency slots and the token charge. Call `settle` with actual usage;
+/// Holds concurrency slots and the charge. Call `settle` with actual usage;
 /// dropping without settling keeps the estimate charged.
 pub struct Admission {
     limiters: Vec<Arc<Limiter>>,
-    charged: u64,
+    charged: Cost,
 }
 
 impl Admission {
-    pub fn charged(&self) -> u64 {
+    pub fn charged(&self) -> Cost {
         self.charged
     }
 
-    pub fn settle(&mut self, actual_tokens: u64) {
-        let delta = actual_tokens as f64 - self.charged as f64;
-        if delta != 0.0 {
-            for l in &self.limiters {
-                if let Some(b) = &l.tokens {
-                    b.adjust(delta);
+    pub fn settle(&mut self, actual: Cost) {
+        let dt = actual.tokens as f64 - self.charged.tokens as f64;
+        let du = actual.usd - self.charged.usd;
+        for l in &self.limiters {
+            if dt != 0.0
+                && let Some(b) = &l.tokens
+            {
+                b.adjust(dt);
+            }
+            if du != 0.0 {
+                for b in l.usd_buckets() {
+                    b.adjust(du);
                 }
             }
         }
-        self.charged = actual_tokens;
+        self.charged = actual;
     }
 }
 
@@ -120,9 +157,9 @@ impl Drop for Admission {
     }
 }
 
-/// Try to admit a request costing `est_tokens` against every limiter (tenant, app, ...)
-/// atomically: either all are charged or none.
-pub fn try_admit(limiters: &[Arc<Limiter>], est_tokens: u64) -> Result<Admission, Rejection> {
+/// Try to admit a request against every limiter (tenant, app, ...) atomically:
+/// either all are charged or none.
+pub fn try_admit(limiters: &[Arc<Limiter>], cost: Cost) -> Result<Admission, Rejection> {
     // Concurrency first: cheap, and it must be reserved before taking tokens.
     let mut reserved: Vec<&Arc<Limiter>> = Vec::new();
     for l in limiters {
@@ -146,45 +183,63 @@ pub fn try_admit(limiters: &[Arc<Limiter>], est_tokens: u64) -> Result<Admission
 
     // Lock all buckets in a fixed order (the order of `limiters`), check, then take.
     let now = Instant::now();
-    let buckets: Vec<(&Bucket, f64)> = limiters
-        .iter()
-        .flat_map(|l| {
-            l.tokens
-                .iter()
-                .map(move |b| (b, est_tokens as f64))
-                .chain(l.requests.iter().map(|b| (b, 1.0)))
-        })
-        .collect();
-    let mut guards: Vec<_> = buckets.iter().map(|(b, _)| b.state.lock()).collect();
-    let mut wait = Duration::ZERO;
-    for ((b, n), g) in buckets.iter().zip(guards.iter_mut()) {
-        b.refill(g, now);
-        wait = wait.max(b.wait_for(g, *n));
+    // (bucket, amount, is_budget)
+    let mut buckets: Vec<(&Bucket, f64, bool)> = Vec::new();
+    for l in limiters {
+        if let Some(b) = &l.tokens {
+            buckets.push((b, cost.tokens as f64, false));
+        }
+        if let Some(b) = &l.requests {
+            buckets.push((b, 1.0, false));
+        }
+        for b in l.usd_buckets() {
+            buckets.push((b, cost.usd, true));
+        }
     }
-    if !wait.is_zero() {
+    let mut guards: Vec<_> = buckets.iter().map(|(b, _, _)| b.state.lock()).collect();
+    let mut rate_wait = Duration::ZERO;
+    let mut budget_wait = Duration::ZERO;
+    for ((b, n, budget), g) in buckets.iter().zip(guards.iter_mut()) {
+        b.refill(g, now);
+        // Rate buckets admit an oversize request once full (else it could never run);
+        // dollar budgets never let one request exceed the whole budget.
+        let w = b.wait_for(g, *n, !*budget);
+        if *budget {
+            budget_wait = budget_wait.max(w);
+        } else {
+            rate_wait = rate_wait.max(w);
+        }
+    }
+    if !budget_wait.is_zero() || !rate_wait.is_zero() {
         drop(guards);
         release(reserved);
-        return Err(Rejection::Rate(wait));
+        return Err(if !budget_wait.is_zero() {
+            Rejection::Budget(budget_wait)
+        } else {
+            Rejection::Rate(rate_wait)
+        });
     }
-    for ((_, n), g) in buckets.iter().zip(guards.iter_mut()) {
+    for ((_, n, _), g) in buckets.iter().zip(guards.iter_mut()) {
         g.0 -= n;
     }
     drop(guards);
     Ok(Admission {
         limiters: limiters.to_vec(),
-        charged: est_tokens,
+        charged: cost,
     })
 }
 
 /// Admit, waiting for bucket refill when that fits before `deadline`.
 pub async fn admit(
     limiters: &[Arc<Limiter>],
-    est_tokens: u64,
+    cost: Cost,
     deadline: Instant,
 ) -> Result<Admission, Rejection> {
     loop {
-        match try_admit(limiters, est_tokens) {
-            Err(Rejection::Rate(w)) if Instant::now() + w <= deadline => {
+        match try_admit(limiters, cost) {
+            Err(Rejection::Rate(w)) | Err(Rejection::Budget(w))
+                if Instant::now() + w <= deadline =>
+            {
                 tokio::time::sleep(w.max(Duration::from_millis(1))).await
             }
             other => return other,
@@ -196,11 +251,19 @@ pub async fn admit(
 mod tests {
     use super::*;
 
+    fn tok(n: u64) -> Cost {
+        Cost {
+            tokens: n,
+            usd: 0.0,
+        }
+    }
+
     fn lim(tpm: Option<u64>, rpm: Option<u64>, conc: Option<u32>) -> Arc<Limiter> {
         Arc::new(Limiter::from_limits(&Limits {
             tokens_per_min: tpm,
             requests_per_min: rpm,
             max_concurrency: conc,
+            ..Default::default()
         }))
     }
 
@@ -209,10 +272,10 @@ mod tests {
         let tenant = lim(Some(1000), None, None);
         let app = lim(Some(300), None, None);
         let ls = vec![tenant.clone(), app.clone()];
-        let a = try_admit(&ls, 200).unwrap();
+        let a = try_admit(&ls, tok(200)).unwrap();
         // App has 100 left: a 200 request must be refused and must not charge the tenant.
         let before = tenant.tokens.as_ref().unwrap().available();
-        assert!(matches!(try_admit(&ls, 200), Err(Rejection::Rate(_))));
+        assert!(matches!(try_admit(&ls, tok(200)), Err(Rejection::Rate(_))));
         let after = tenant.tokens.as_ref().unwrap().available();
         assert!((before - after).abs() < 1.0);
         drop(a);
@@ -222,9 +285,9 @@ mod tests {
     fn settle_refunds_unused_tokens() {
         let app = lim(Some(1000), None, None);
         let ls = vec![app.clone()];
-        let mut a = try_admit(&ls, 800).unwrap();
+        let mut a = try_admit(&ls, tok(800)).unwrap();
         assert!(app.tokens.as_ref().unwrap().available() < 201.0);
-        a.settle(100);
+        a.settle(tok(100));
         assert!(app.tokens.as_ref().unwrap().available() > 899.0);
     }
 
@@ -232,19 +295,19 @@ mod tests {
     fn concurrency_cap_and_release() {
         let app = lim(None, None, Some(1));
         let ls = vec![app.clone()];
-        let a = try_admit(&ls, 1).unwrap();
-        assert_eq!(try_admit(&ls, 1).err(), Some(Rejection::Concurrency));
+        let a = try_admit(&ls, tok(1)).unwrap();
+        assert_eq!(try_admit(&ls, tok(1)).err(), Some(Rejection::Concurrency));
         drop(a);
-        assert!(try_admit(&ls, 1).is_ok());
+        assert!(try_admit(&ls, tok(1)).is_ok());
     }
 
     #[test]
     fn requests_per_minute() {
         let app = lim(None, Some(2), None);
         let ls = vec![app];
-        let _a = try_admit(&ls, 1).unwrap();
-        let _b = try_admit(&ls, 1).unwrap();
-        match try_admit(&ls, 1) {
+        let _a = try_admit(&ls, tok(1)).unwrap();
+        let _b = try_admit(&ls, tok(1)).unwrap();
+        match try_admit(&ls, tok(1)) {
             Err(Rejection::Rate(w)) => {
                 assert!(w > Duration::from_secs(20) && w <= Duration::from_secs(30))
             }
@@ -256,13 +319,55 @@ mod tests {
     async fn admit_waits_when_deadline_allows() {
         let app = lim(Some(6000), None, None); // 100 tokens/s
         let ls = vec![app];
-        let _a = try_admit(&ls, 6000).unwrap();
+        let _a = try_admit(&ls, tok(6000)).unwrap();
         let t = Instant::now();
-        let r = admit(&ls, 10, Instant::now() + Duration::from_secs(1)).await;
+        let r = admit(&ls, tok(10), Instant::now() + Duration::from_secs(1)).await;
         assert!(r.is_ok());
         assert!(t.elapsed() >= Duration::from_millis(80));
         // A deadline too short to refill rejects immediately.
-        let r = admit(&ls, 5000, Instant::now() + Duration::from_millis(10)).await;
+        let r = admit(&ls, tok(5000), Instant::now() + Duration::from_millis(10)).await;
         assert!(matches!(r, Err(Rejection::Rate(_))));
+    }
+
+    #[test]
+    fn dollar_budget_rejects_and_refunds() {
+        let app = Arc::new(Limiter::from_limits(&Limits {
+            usd_per_day: Some(1.0),
+            ..Default::default()
+        }));
+        let ls = vec![app.clone()];
+        let mut a = try_admit(
+            &ls,
+            Cost {
+                tokens: 0,
+                usd: 0.9,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            try_admit(
+                &ls,
+                Cost {
+                    tokens: 0,
+                    usd: 0.5
+                }
+            ),
+            Err(Rejection::Budget(_))
+        ));
+        a.settle(Cost {
+            tokens: 0,
+            usd: 0.1,
+        });
+        assert!(app.usd_available().unwrap() > 0.89);
+        assert!(
+            try_admit(
+                &ls,
+                Cost {
+                    tokens: 0,
+                    usd: 0.5
+                }
+            )
+            .is_ok()
+        );
     }
 }

@@ -28,21 +28,51 @@ async fn passthrough_overhead() {
     let http = reqwest::Client::new();
     let n = 3000;
     for _ in 0..200 {
-        gw.post("/v1/chat/completions", "bench", body.clone()).send().await.unwrap().bytes().await.unwrap();
-        http.post(format!("{}/v1/chat/completions", up.url)).json(&direct_body).send().await.unwrap().bytes().await.unwrap();
+        gw.post("/v1/chat/completions", "bench", body.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        http.post(format!("{}/v1/chat/completions", up.url))
+            .json(&direct_body)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
     }
     let (mut direct, mut via) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for _ in 0..n {
         let t = Instant::now();
-        http.post(format!("{}/v1/chat/completions", up.url)).json(&direct_body).send().await.unwrap().bytes().await.unwrap();
+        http.post(format!("{}/v1/chat/completions", up.url))
+            .json(&direct_body)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
         direct.push(t.elapsed());
         let t = Instant::now();
-        gw.post("/v1/chat/completions", "bench", body.clone()).send().await.unwrap().bytes().await.unwrap();
+        gw.post("/v1/chat/completions", "bench", body.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
         via.push(t.elapsed());
     }
     let (d50, d99) = (pct(&mut direct, 0.5), pct(&mut direct, 0.99));
     let (v50, v99) = (pct(&mut via, 0.5), pct(&mut via, 0.99));
     println!("direct  p50 {d50:?}  p99 {d99:?}");
     println!("gateway p50 {v50:?}  p99 {v99:?}");
-    println!("added   p50 {:?}  p99 {:?}", v50.saturating_sub(d50), v99.saturating_sub(d99));
+    println!(
+        "added   p50 {:?}  p99 {:?}",
+        v50.saturating_sub(d50),
+        v99.saturating_sub(d99)
+    );
 }

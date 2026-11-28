@@ -22,9 +22,16 @@ models:
     strategy: latency_score     # latency_score | weighted_round_robin | least_inflight | affinity
     max_inflight: 64            # when reached, requests queue by QoS class
     max_attempts: 3
+    adaptive: { min: 8, max: 256 }  # AIMD around max_inflight
+    hedge_after_ms: 1500        # interactive only: race a second target if the first is slow
+    degrade_to: chat-cheap      # when over dollar budget or saturated
+    degrade_on: [budget, saturated]
     targets:
-      - { provider: anthropic, model: claude-sonnet-5-5, weight: 3 }
-      - { provider: openai, model: gpt-5.5-mini, tier: 1 }   # fallback tier
+      - { provider: anthropic, model: claude-sonnet-5-5, weight: 3, price: { input_per_mtok: 3, output_per_mtok: 15 } }
+      - { provider: openai, model: gpt-5.5-mini, tier: 1, price: { input_per_mtok: 0.25, output_per_mtok: 2 } }   # fallback tier
+  chat-cheap:
+    targets:
+      - { provider: openai, model: gpt-5.5-nano, price: { input_per_mtok: 0.05, output_per_mtok: 0.4 } }
   chat-cached:
     strategy: affinity          # same conversation -> same upstream, keeps prompt caches warm
     targets:
@@ -40,11 +47,11 @@ qos:
 
 tenants:
   - id: acme
-    limits: { tokens_per_min: 2000000 }
+    limits: { tokens_per_min: 2000000, usd_per_month: 5000 }
     apps:
       - id: support-bot
         class: interactive
-        limits: { tokens_per_min: 400000, requests_per_min: 600, max_concurrency: 50 }
+        limits: { tokens_per_min: 400000, requests_per_min: 600, max_concurrency: 50, usd_per_day: 100 }
         allow_models: [chat-default, chat-cached]
         keys:
           # generate with: kaproxy gen-key

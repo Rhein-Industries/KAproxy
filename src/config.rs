@@ -91,6 +91,10 @@ pub struct Limits {
     pub tokens_per_min: Option<u64>,
     pub requests_per_min: Option<u64>,
     pub max_concurrency: Option<u32>,
+    /// Rolling 24 h dollar budget (needs `price` on targets).
+    pub usd_per_day: Option<f64>,
+    /// Rolling 30 day dollar budget.
+    pub usd_per_month: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -237,6 +241,54 @@ pub struct ModelConfig {
     #[serde(default = "default_attempts")]
     pub max_attempts: u32,
     pub targets: Vec<TargetConfig>,
+    /// Alias to route to instead when this pool cannot take the request (see `degrade_on`).
+    pub degrade_to: Option<String>,
+    /// When to degrade. Defaults to both `budget` and `saturated` if `degrade_to` is set.
+    #[serde(default)]
+    pub degrade_on: Vec<DegradeOn>,
+    /// Adapt `max_inflight` between these bounds with AIMD, driven by 429/529s and timeouts.
+    pub adaptive: Option<Adaptive>,
+    /// Interactive class only: if the first target has not sent a byte after this long,
+    /// race a second target and keep whichever answers first.
+    pub hedge_after_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DegradeOn {
+    /// The app's or tenant's dollar budget cannot afford this pool but can afford `degrade_to`.
+    Budget,
+    /// This pool has no free slot right now and `degrade_to` does.
+    Saturated,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adaptive {
+    pub min: u32,
+    pub max: u32,
+}
+
+/// USD per million tokens.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    pub input_per_mtok: f64,
+    pub output_per_mtok: f64,
+    /// Defaults to 10% of the input price.
+    pub cached_input_per_mtok: Option<f64>,
+}
+
+impl Price {
+    pub fn cost(&self, input: u64, cached: u64, output: u64) -> f64 {
+        let cached_price = self
+            .cached_input_per_mtok
+            .unwrap_or(self.input_per_mtok * 0.1);
+        (input.saturating_sub(cached) as f64 * self.input_per_mtok
+            + cached as f64 * cached_price
+            + output as f64 * self.output_per_mtok)
+            / 1_000_000.0
+    }
 }
 
 fn default_attempts() -> u32 {
@@ -253,6 +305,7 @@ pub struct TargetConfig {
     /// 0 = primary. Higher tiers are used only when every lower tier is unhealthy or exhausted.
     #[serde(default)]
     pub tier: u32,
+    pub price: Option<Price>,
 }
 
 fn default_weight() -> u32 {
@@ -290,6 +343,19 @@ impl Config {
             }
             if m.max_inflight == Some(0) {
                 bail!("model `{alias}` has max_inflight 0");
+            }
+            if let Some(d) = &m.degrade_to
+                && (d == alias || !self.models.contains_key(d))
+            {
+                bail!("model `{alias}` degrades to unknown or self alias `{d}`");
+            }
+            if let Some(a) = m.adaptive {
+                if a.min == 0 || a.min > a.max {
+                    bail!("model `{alias}`: adaptive needs 0 < min <= max");
+                }
+                if m.max_inflight.is_none() {
+                    bail!("model `{alias}`: adaptive needs max_inflight as the starting limit");
+                }
             }
         }
         let mut tenants = HashSet::new();
@@ -344,6 +410,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("unknown provider"));
+    }
+
+    #[test]
+    fn price_cost() {
+        let p = Price {
+            input_per_mtok: 3.0,
+            output_per_mtok: 15.0,
+            cached_input_per_mtok: None,
+        };
+        let c = p.cost(1_000_000, 500_000, 100_000);
+        assert!((c - (1.5 + 0.15 + 1.5)).abs() < 1e-9);
     }
 
     #[test]

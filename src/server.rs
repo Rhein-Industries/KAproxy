@@ -21,11 +21,11 @@ use serde_json::{Value, json};
 
 use crate::adapters::{self, StreamDecoder, StreamEncoder};
 use crate::auth::Principal;
-use crate::config::{Class, Strategy};
+use crate::config::{Class, DegradeOn, Strategy};
 use crate::ir::{Family, Request, StreamEvent, Usage};
 use crate::lb::{self, InflightGuard, Target};
 use crate::qos::Permit;
-use crate::ratelimit::{self, Admission, Rejection};
+use crate::ratelimit::{self, Admission, Cost, Rejection};
 use crate::runtime::Runtime;
 use crate::sse::{SseEvent, SseParser, frame};
 
@@ -180,7 +180,8 @@ async fn handle(s: Arc<AppState>, family: Family, headers: HeaderMap, body: Byte
 struct Settle {
     admission: Admission,
     usage: Usage,
-    estimate: u64,
+    estimate: Cost,
+    actual_usd: Option<f64>,
     principal: Arc<Principal>,
     alias: String,
     class: Class,
@@ -194,7 +195,10 @@ struct Settle {
 impl Drop for Settle {
     fn drop(&mut self) {
         let actual = if self.usage.total() > 0 {
-            self.usage.total()
+            Cost {
+                tokens: self.usage.total(),
+                usd: self.actual_usd.unwrap_or(self.estimate.usd),
+            }
         } else {
             self.estimate
         };
@@ -226,13 +230,14 @@ impl Drop for Settle {
             &[&labels[..], &[("kind", "cached_input".to_string())]].concat()
         )
         .increment(self.usage.cached_input_tokens);
+        counter!("kaproxy_cost_microusd_total", &labels[..]).increment((actual.usd * 1e6) as u64);
         let dur = self.start.elapsed();
         histogram!("kaproxy_request_duration_seconds", &labels[..]).record(dur.as_secs_f64());
         tracing::info!(
             tenant = %p.tenant, app = %p.app, key = %p.key_id, model = %self.alias, target = %self.target,
             class = self.class.as_str(), outcome = self.outcome,
             input_tokens = self.usage.input_tokens, output_tokens = self.usage.output_tokens,
-            estimated_tokens = self.estimate, duration_ms = dur.as_millis() as u64,
+            estimated_tokens = self.estimate.tokens, cost_usd = actual.usd, duration_ms = dur.as_millis() as u64,
             "request settled"
         );
     }
@@ -336,57 +341,116 @@ async fn pipeline(
         .map_or(class_cfg.max_queue_ms, |d| d.min(class_cfg.max_queue_ms));
     let deadline = start + Duration::from_millis(max_wait);
 
-    // 5. Estimate cost: ~4 bytes per input token plus the output budget.
+    // 5. Estimate cost: ~4 bytes per input token plus the output budget, priced at the
+    //    pool's most expensive primary target.
     let max_out = body_v
         .get("max_tokens")
         .or_else(|| body_v.get("max_completion_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(rt.defaults.estimate_max_tokens);
-    let estimate = body.len() as u64 / 4 + max_out;
-
-    // 6. Admission: tenant and app buckets + concurrency. Waits for refill if the deadline allows.
-    let limiters = rt.limiters_for(&principal);
-    let admission = ratelimit::admit(&limiters, estimate, deadline).await.map_err(|r| {
-        counter!("kaproxy_admission_rejected_total", "reason" => match r { Rejection::Rate(_) => "rate", Rejection::Concurrency => "concurrency" }).increment(1);
-        match r {
-            Rejection::Rate(w) => GwError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                format!("token or request budget for `{}` exhausted", principal.app_key),
-            )
-            .retry_after(Some(w)),
-            Rejection::Concurrency => GwError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                format!("too many concurrent requests for `{}`", principal.app_key),
-            )
-            .retry_after(Some(Duration::from_secs(1))),
-        }
-    })?;
-
-    // 7. Scheduling: wait for a pool slot in this class's queue.
-    let queue_start = Instant::now();
-    let permit = match &pool.scheduler {
-        Some(sched) => Some(
-            sched
-                .acquire(class, &principal.app_key, estimate, deadline)
-                .await
-                .map_err(|_| {
-                    counter!("kaproxy_queue_timeouts_total", "class" => class.as_str())
-                        .increment(1);
-                    GwError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "overloaded_error",
-                        format!(
-                            "model `{alias}` is saturated and the {} queue deadline passed",
-                            class.as_str()
-                        ),
-                    )
-                    .retry_after(Some(Duration::from_secs(1)))
-                })?,
-        ),
-        None => None,
+    let est_in = body.len() as u64 / 4;
+    let mut pool = pool;
+    let mut alias = alias;
+    let mut degraded_from: Option<String> = None;
+    let mut cost = Cost {
+        tokens: est_in + max_out,
+        usd: pool.estimate_usd(est_in, max_out),
     };
+
+    // 6. Admission: tenant and app buckets, dollar budgets, concurrency. Waits for refill
+    //    if the deadline allows; degrades to a cheaper alias when the budget is short.
+    let limiters = rt.limiters_for(&principal);
+    let admission = loop {
+        match ratelimit::admit(&limiters, cost, deadline).await {
+            Ok(a) => break a,
+            Err(Rejection::Budget(w)) => {
+                if degraded_from.is_none()
+                    && let Some(to) = pool.degrades_on(DegradeOn::Budget)
+                    && let Some(p2) = rt.pools.get(to)
+                {
+                    counter!("kaproxy_degraded_total", "model" => alias.clone(), "reason" => "budget").increment(1);
+                    degraded_from = Some(std::mem::replace(&mut alias, to.to_string()));
+                    pool = p2;
+                    cost.usd = pool.estimate_usd(est_in, max_out);
+                    continue;
+                }
+                counter!("kaproxy_admission_rejected_total", "reason" => "budget").increment(1);
+                return Err(GwError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    format!("dollar budget for `{}` exhausted", principal.app_key),
+                )
+                .retry_after(Some(w)));
+            }
+            Err(Rejection::Rate(w)) => {
+                counter!("kaproxy_admission_rejected_total", "reason" => "rate").increment(1);
+                return Err(GwError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    format!(
+                        "token or request budget for `{}` exhausted",
+                        principal.app_key
+                    ),
+                )
+                .retry_after(Some(w)));
+            }
+            Err(Rejection::Concurrency) => {
+                counter!("kaproxy_admission_rejected_total", "reason" => "concurrency")
+                    .increment(1);
+                return Err(GwError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    format!("too many concurrent requests for `{}`", principal.app_key),
+                )
+                .retry_after(Some(Duration::from_secs(1))));
+            }
+        }
+    };
+
+    // 7. Scheduling: take a free slot, degrade to an alias with a free slot, or queue by class.
+    let queue_start = Instant::now();
+    let mut permit = None;
+    if let Some(sched) = &pool.scheduler {
+        permit = sched.try_acquire();
+        if permit.is_none()
+            && degraded_from.is_none()
+            && let Some(to) = pool.degrades_on(DegradeOn::Saturated)
+            && let Some(p2) = rt.pools.get(to)
+        {
+            let p2_permit = match &p2.scheduler {
+                Some(s2) => s2.try_acquire().map(Some),
+                None => Some(None),
+            };
+            if let Some(p2_permit) = p2_permit {
+                counter!("kaproxy_degraded_total", "model" => alias.clone(), "reason" => "saturated").increment(1);
+                degraded_from = Some(std::mem::replace(&mut alias, to.to_string()));
+                pool = p2;
+                permit = p2_permit;
+            }
+        }
+        if permit.is_none()
+            && let Some(sched) = &pool.scheduler
+        {
+            permit = Some(
+                sched
+                    .acquire(class, &principal.app_key, cost.tokens, deadline)
+                    .await
+                    .map_err(|_| {
+                        counter!("kaproxy_queue_timeouts_total", "class" => class.as_str())
+                            .increment(1);
+                        GwError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "overloaded_error",
+                            format!(
+                                "model `{alias}` is saturated and the {} queue deadline passed",
+                                class.as_str()
+                            ),
+                        )
+                        .retry_after(Some(Duration::from_secs(1)))
+                    })?,
+            );
+        }
+    }
     let queue_wait = queue_start.elapsed();
     histogram!("kaproxy_queue_wait_seconds", "class" => class.as_str())
         .record(queue_wait.as_secs_f64());
@@ -394,7 +458,8 @@ async fn pipeline(
     let mut settle = Settle {
         admission,
         usage: Usage::default(),
-        estimate,
+        estimate: cost,
+        actual_usd: None,
         principal: principal.clone(),
         alias: alias.clone(),
         class,
@@ -412,10 +477,18 @@ async fn pipeline(
         .and_then(|o| o.get("include_usage"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let ctx = BodyCtx {
+        family,
+        body: &body_v,
+        stream,
+        client_include_usage,
+        anthropic_max_tokens: rt.defaults.anthropic_max_tokens,
+    };
     let mut ir: Option<Request> = None;
     let mut tried = Vec::new();
     let mut last_err = None;
     let attempts = pool.max_attempts as usize;
+    let hedge = pool.hedge_after.filter(|_| class == Class::Interactive);
 
     // 8. Route with failover. Retries happen only before the first byte reaches the client.
     while tried.len() < attempts {
@@ -424,42 +497,64 @@ async fn pipeline(
         };
         tried.push(idx);
         let target = pool.targets[idx].clone();
-        let same = target.provider.family == family;
+        let up_body = ctx.build(&target, &mut ir)?;
+        let first = attempt(
+            &target,
+            &headers,
+            up_body,
+            target.provider.family == family,
+            stream,
+            family,
+        );
 
-        let up_body = if same {
-            let mut b = body_v.clone();
-            b["model"] = json!(target.model);
-            if stream && family == Family::Openai && !client_include_usage {
-                // Ask for usage so admission can reconcile; the usage chunk is stripped on the way back.
-                b["stream_options"] = json!({"include_usage": true});
-            }
-            b
-        } else {
-            if ir.is_none() {
-                let decoded = adapters::decode_request(family, &body_v).map_err(|e| {
-                    GwError::new(StatusCode::BAD_REQUEST, "invalid_request_error", e)
-                })?;
-                if !decoded.dropped.is_empty() {
-                    tracing::debug!(dropped = ?decoded.dropped, "fields dropped in translation");
+        let (target, result) = match hedge {
+            Some(h) if tried.len() < attempts => {
+                tokio::pin!(first);
+                tokio::select! {
+                    r = &mut first => (target.clone(), r),
+                    _ = tokio::time::sleep(h) => match pool.pick(&tried, affinity) {
+                        None => (target.clone(), first.await),
+                        Some(i2) => {
+                            tried.push(i2);
+                            let t2 = pool.targets[i2].clone();
+                            let b2 = ctx.build(&t2, &mut ir)?;
+                            counter!("kaproxy_hedged_total", "model" => alias.clone()).increment(1);
+                            let second = attempt(&t2, &headers, b2, t2.provider.family == family, stream, family);
+                            tokio::pin!(second);
+                            tokio::select! {
+                                r = &mut first => match r {
+                                    Ok(_) | Err(AttemptError::Fatal(_)) => (target.clone(), r),
+                                    Err(AttemptError::Retryable(e)) => {
+                                        tracing::warn!(error = %e.message, "hedged attempt failed");
+                                        (t2.clone(), second.await)
+                                    }
+                                },
+                                r = &mut second => match r {
+                                    Ok(_) | Err(AttemptError::Fatal(_)) => (t2.clone(), r),
+                                    Err(AttemptError::Retryable(e)) => {
+                                        tracing::warn!(error = %e.message, "hedged attempt failed");
+                                        (target.clone(), first.await)
+                                    }
+                                },
+                            }
+                        }
+                    },
                 }
-                ir = Some(decoded);
             }
-            adapters::encode_request(
-                target.provider.family,
-                ir.as_ref().unwrap(),
-                &target.model,
-                rt.defaults.anthropic_max_tokens,
-            )
+            _ => (target.clone(), first.await),
         };
 
-        match attempt(&target, &headers, up_body, same, stream, family).await {
+        match result {
             Ok(ok) => {
+                pool.feedback(false);
                 counter!("kaproxy_upstream_attempts_total", "target" => target.id.clone(), "result" => "ok").increment(1);
                 settle.target = target.id.clone();
                 settle._inflight = Some(ok.inflight);
+                let same = target.provider.family == family;
                 let mut resp = match ok.kind {
                     OkKind::Full { body, usage } => {
                         settle.usage = usage;
+                        settle.actual_usd = Some(target.cost(&usage));
                         settle.outcome = "ok";
                         drop(settle);
                         Response::builder()
@@ -479,7 +574,7 @@ async fn pipeline(
                             client_include_usage,
                         );
                         let idle = Duration::from_millis(target.provider.timeouts.idle_ms);
-                        let body = stream_body(st, settle, first, rest, idle);
+                        let body = stream_body(st, settle, target.clone(), first, rest, idle);
                         Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -499,9 +594,16 @@ async fn pipeline(
                     "x-kaproxy-queue-ms",
                     HeaderValue::from(queue_wait.as_millis() as u64),
                 );
+                if let Some(from) = &degraded_from
+                    && let Ok(v) = HeaderValue::from_str(&format!("{from} -> {alias}"))
+                {
+                    h.insert("x-kaproxy-degraded", v);
+                }
                 return Ok(resp);
             }
             Err(AttemptError::Retryable(e)) => {
+                let overload = matches!(e.status.as_u16(), 429 | 503 | 504 | 529);
+                pool.feedback(overload);
                 counter!("kaproxy_upstream_attempts_total", "target" => target.id.clone(), "result" => "retry").increment(1);
                 tracing::warn!(target = %target.id, status = %e.status, error = %e.message, "upstream attempt failed");
                 last_err = Some(e);
@@ -535,6 +637,43 @@ async fn pipeline(
             format!("no upstream available for `{alias}`"),
         ),
     })
+}
+
+/// Everything needed to build an upstream body for any target.
+struct BodyCtx<'a> {
+    family: Family,
+    body: &'a Value,
+    stream: bool,
+    client_include_usage: bool,
+    anthropic_max_tokens: u64,
+}
+
+impl BodyCtx<'_> {
+    fn build(&self, target: &Target, ir: &mut Option<Request>) -> Result<Value, GwError> {
+        if target.provider.family == self.family {
+            let mut b = self.body.clone();
+            b["model"] = json!(target.model);
+            if self.stream && self.family == Family::Openai && !self.client_include_usage {
+                // Ask for usage so admission can reconcile; the usage chunk is stripped on the way back.
+                b["stream_options"] = json!({"include_usage": true});
+            }
+            return Ok(b);
+        }
+        if ir.is_none() {
+            let decoded = adapters::decode_request(self.family, self.body)
+                .map_err(|e| GwError::new(StatusCode::BAD_REQUEST, "invalid_request_error", e))?;
+            if !decoded.dropped.is_empty() {
+                tracing::debug!(dropped = ?decoded.dropped, "fields dropped in translation");
+            }
+            *ir = Some(decoded);
+        }
+        Ok(adapters::encode_request(
+            target.provider.family,
+            ir.as_ref().unwrap(),
+            &target.model,
+            self.anthropic_max_tokens,
+        ))
+    }
 }
 
 enum OkKind {
@@ -833,6 +972,7 @@ fn is_usage_only_chunk(data: &str) -> bool {
 fn stream_body(
     mut st: StreamState,
     mut settle: Settle,
+    target: Arc<Target>,
     first: Bytes,
     mut rest: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
     idle: Duration,
@@ -875,6 +1015,7 @@ fn stream_body(
             }
         }
         settle.usage = st.usage;
+        settle.actual_usd = Some(target.cost(&st.usage));
         settle.outcome = if failed || st.saw_error { "stream_error" } else { "ok" };
         drop(settle);
     };

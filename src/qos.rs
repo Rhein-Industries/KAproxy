@@ -162,6 +162,33 @@ impl Scheduler {
         }
     }
 
+    /// Take a slot only if one is free right now and nobody is queued.
+    pub fn try_acquire(self: &Arc<Self>) -> Option<Permit> {
+        let mut s = self.state.lock();
+        let queued: usize = s.classes.iter().map(|c| c.len).sum();
+        if s.inflight < s.limit && queued == 0 {
+            s.inflight += 1;
+            Some(Permit {
+                sched: self.clone(),
+                armed: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.state.lock().limit
+    }
+
+    /// Change the concurrency limit. Raising it wakes queued requests; lowering it lets
+    /// in-flight requests drain.
+    pub fn set_limit(self: &Arc<Self>, limit: u32) {
+        let mut s = self.state.lock();
+        s.limit = limit.max(1);
+        self.dispatch(&mut s);
+    }
+
     fn release(self: &Arc<Self>) {
         let mut s = self.state.lock();
         s.inflight -= 1;
@@ -311,6 +338,27 @@ mod tests {
         let order = serve_order([8, 4, 1, 0], reqs).await;
         let pos_last_small = order.iter().position(|&i| i == 8).unwrap();
         assert!(pos_last_small <= 6, "small app starved: {order:?}");
+    }
+
+    #[tokio::test]
+    async fn raising_limit_wakes_waiters() {
+        let s = Scheduler::new(1, [8, 4, 1, 0]);
+        let _p = s
+            .acquire(Class::Standard, &Arc::from("a"), 1, far())
+            .await
+            .unwrap();
+        assert!(s.try_acquire().is_none());
+        let s2 = s.clone();
+        let h = tokio::spawn(async move {
+            s2.acquire(Class::Standard, &Arc::from("b"), 1, far())
+                .await
+                .is_ok()
+        });
+        while s.snapshot().queued[1] == 0 {
+            tokio::task::yield_now().await;
+        }
+        s.set_limit(2);
+        assert!(h.await.unwrap());
     }
 
     #[tokio::test]
