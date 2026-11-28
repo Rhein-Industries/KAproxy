@@ -16,6 +16,7 @@ cargo test --release --test overhead -- --ignored --nocapture
 | Response cache + OpenTelemetry spans (cache off for the alias, no exporter) | 0.17 ms | 0.27 ms |
 | Cluster mode, Redis sync every 20 ms (A/B against the previous build in the same session: 0.20 / 0.33 ms) | 0.20 ms | 0.31 ms |
 | MCP gateway (LLM path; A/B against the cluster build: 0.18 / 0.26 ms) | 0.18 ms | 0.30 ms |
+| Semantic cache (off for the alias; three A/B runs against the MCP build on a slower host: 0.11 / 0.19 to 0.21 ms) | 0.11 ms | 0.17 to 0.19 ms |
 | Vertex AI provider (A/B against the MCP build in the same session, 3 runs each: base 0.11–0.12 / 0.17–0.22 ms, new 0.10–0.12 / 0.20–0.23 ms) | 0.11 ms | 0.22 ms |
 
 Target: under 1 ms added at P99.
@@ -27,6 +28,16 @@ An MCP tool call through `/mcp/{server}` adds 0.15 to 0.18 ms P50 and about 0.33
 Run with `KAPROXY_BENCH_REDIS=redis://127.0.0.1:6379` to benchmark with cluster sync running. A noisy host moves these numbers by about ±0.03 ms, so compare builds A/B in the same session.
 
 A cache hit takes 0.11 ms P50 and 0.26 ms P99 end to end, measured from the client with no upstream call (`cache_hit_latency` in the same file). That is faster than one direct request to the in-process mock.
+
+A semantic hit takes 0.31 ms P50 and 0.44 to 0.53 ms P99 end to end (`semantic_hit_latency`), including one embedding call to an in-process mock returning 1536 dimensions. Against a real embeddings API, add that API's latency to every exact miss on an alias with `cache.semantic`; `timeout_ms` caps it.
+
+The index scan is exact (no approximate search) over int8 vectors, with AVX2 when the CPU has it (`cargo test --release --lib lookup_scan_cost -- --ignored --nocapture`):
+
+| Entries in one partition x dimensions | Lookup |
+|---|---|
+| 1,000 x 1536 | 0.07 ms |
+| 10,000 x 1536 | 0.87 ms |
+| 10,000 x 384 | 0.24 ms |
 
 ## Realtime (WebSocket) relay
 

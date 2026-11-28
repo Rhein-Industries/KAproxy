@@ -107,7 +107,7 @@ async fn status(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response 
         "tenants": tenants,
         "apps": apps,
         "end_users_tracked": rt.end_user_limiters.len(),
-        "cache": { "entries": cache_entries, "bytes": cache_bytes },
+        "cache": { "entries": cache_entries, "bytes": cache_bytes, "semantic": s.semantic.status() },
         "cluster": s.cluster.get().map(|c| c.json()),
     }))
     .into_response()
@@ -217,5 +217,6 @@ async fn reload_config(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Re
 async fn clear_cache(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     require_admin!(s, headers);
     s.cache.clear();
+    s.semantic.clear();
     Json(json!({"cleared": true})).into_response()
 }

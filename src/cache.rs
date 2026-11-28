@@ -23,6 +23,17 @@ pub struct Entry {
     expires: Instant,
 }
 
+impl Entry {
+    pub fn new(body: Bytes, stream: bool, target: &str, ttl: Duration) -> Self {
+        Self {
+            body,
+            stream,
+            target: Arc::from(target),
+            expires: Instant::now() + ttl,
+        }
+    }
+}
+
 pub struct ResponseCache {
     inner: moka::sync::Cache<Key, Arc<Entry>>,
     max_entry: usize,
@@ -74,13 +85,18 @@ impl ResponseCache {
         self.max_entry
     }
 
+    /// Who an entry is shared between, as bytes for hashing.
+    pub fn scope_id<'a>(cfg: &ModelCache, p: &'a Principal) -> &'a [u8] {
+        match cfg.scope {
+            CacheScope::Global => b"*",
+            CacheScope::Tenant => p.tenant.as_bytes(),
+            CacheScope::App => p.app_key.as_bytes(),
+        }
+    }
+
     pub fn key(cfg: &ModelCache, p: &Principal, alias: &str, shape: &str, body: &Value) -> Key {
         let mut h = Sha256::new();
-        match cfg.scope {
-            CacheScope::Global => h.update(b"*"),
-            CacheScope::Tenant => h.update(p.tenant.as_bytes()),
-            CacheScope::App => h.update(p.app_key.as_bytes()),
-        }
+        h.update(Self::scope_id(cfg, p));
         for part in [alias.as_bytes(), shape.as_bytes()] {
             h.update([0]);
             h.update(part);
@@ -104,15 +120,14 @@ impl ResponseCache {
         if body.len() > self.max_entry {
             return;
         }
-        self.inner.insert(
-            k,
-            Arc::new(Entry {
-                body,
-                stream,
-                target: Arc::from(target),
-                expires: Instant::now() + ttl,
-            }),
-        );
+        self.inner
+            .insert(k, Arc::new(Entry::new(body, stream, target, ttl)));
+    }
+
+    pub fn insert(&self, k: Key, e: Arc<Entry>) {
+        if e.body.len() <= self.max_entry {
+            self.inner.insert(k, e);
+        }
     }
 
     pub fn clear(&self) {
@@ -130,6 +145,23 @@ pub struct Sink {
     pub cache: Arc<ResponseCache>,
     pub key: Key,
     pub ttl: Duration,
+    /// Also index it for semantic lookups.
+    pub semantic: Option<crate::semantic::Pending>,
+}
+
+impl Sink {
+    /// Store a complete response. Returns false if it is too large to cache.
+    pub fn store(self, body: Bytes, stream: bool, target: &str) -> bool {
+        if body.len() > self.cache.max_entry {
+            return false;
+        }
+        if let Some(p) = self.semantic {
+            let sem = p.sem.clone();
+            sem.commit(p, self.key, self.ttl, &body, stream, target);
+        }
+        self.cache.put(self.key, body, stream, target, self.ttl);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +180,7 @@ mod tests {
         let c = ResponseCache::new(&CacheStore {
             max_bytes: 1 << 20,
             max_entry_bytes: 10,
+            ..Default::default()
         });
         c.put(
             [1; 32],
