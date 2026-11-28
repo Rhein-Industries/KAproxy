@@ -136,6 +136,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             passthrough(Family::Openai, "/v1/completions"),
         )
         .route("/v1beta/models/{*rest}", post(gemini))
+        .route("/v1/realtime", get(crate::realtime::openai))
+        .route("/ws/{method}", get(crate::realtime::gemini))
         .route("/v1/models", get(models))
         .route("/healthz", get(|| async { "ok" }))
         .route("/metrics", get(metrics_handler))
@@ -293,16 +295,16 @@ async fn models(State(s): State<Arc<AppState>>, peer: Peer, headers: HeaderMap) 
 
 #[derive(Debug)]
 pub struct GwError {
-    status: StatusCode,
-    kind: String,
-    message: String,
-    retry_after: Option<Duration>,
+    pub(crate) status: StatusCode,
+    pub(crate) kind: String,
+    pub(crate) message: String,
+    pub(crate) retry_after: Option<Duration>,
     /// Raw upstream body to pass through unchanged (same family only).
     raw: Option<Bytes>,
 }
 
 impl GwError {
-    fn new(status: StatusCode, kind: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, kind: &str, message: impl Into<String>) -> Self {
         Self {
             status,
             kind: kind.to_string(),
@@ -312,12 +314,12 @@ impl GwError {
         }
     }
 
-    fn retry_after(mut self, d: Option<Duration>) -> Self {
+    pub(crate) fn retry_after(mut self, d: Option<Duration>) -> Self {
         self.retry_after = d;
         self
     }
 
-    fn into_response(self, family: Family) -> Response {
+    pub(crate) fn into_response(self, family: Family) -> Response {
         let body = match self.raw {
             Some(b) => b,
             None => {
@@ -338,7 +340,7 @@ impl GwError {
     }
 }
 
-fn kind_for_status(s: StatusCode) -> &'static str {
+pub(crate) fn kind_for_status(s: StatusCode) -> &'static str {
     match s.as_u16() {
         400 | 413 | 422 => "invalid_request_error",
         401 => "authentication_error",
@@ -514,7 +516,7 @@ fn cache_hit(
     b.body(Body::from(e.body.clone())).unwrap()
 }
 
-fn header_str<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
+pub(crate) fn header_str<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
     h.get(k).and_then(|v| v.to_str().ok())
 }
 
