@@ -53,11 +53,24 @@ models:
   chat-cheap:
     targets:
       - { provider: openai, model: gpt-5.5-nano, price: { input_per_mtok: 0.05, output_per_mtok: 0.4 } }
+  voice:                        # realtime sessions: GET /v1/realtime?model=voice
+    max_inflight: 50            # each open session holds one slot; extra sessions queue by class
+    targets:
+      - { provider: openai, model: gpt-realtime, price: { input_per_mtok: 4, cached_input_per_mtok: 0.4, output_per_mtok: 16, audio_input_per_mtok: 32, audio_output_per_mtok: 64 } }
+      - { provider: azure, model: my-realtime-deployment, tier: 1 }
+  live:                         # Gemini Live: setup.model = "models/live"
+    targets:
+      - { provider: gemini, model: gemini-live-2.5-flash-preview }
   chat-cached:
     strategy: affinity          # same conversation -> same upstream, keeps prompt caches warm
     targets:
       - { provider: anthropic, model: claude-sonnet-5-5 }
       - { provider: local-vllm, model: llama-4-70b }
+
+realtime:
+  max_session_secs: 3600        # hard cap per session
+  idle_timeout_secs: 600        # close after this long with no message either way (0 = never)
+  estimate_tokens: 8192         # reserved at session start; live usage replaces it once larger
 
 qos:
   classes:
