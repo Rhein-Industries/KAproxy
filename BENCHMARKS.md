@@ -21,7 +21,9 @@ Target: under 1 ms added at P99.
 
 An MCP tool call through `/mcp/{server}` adds 0.15 to 0.18 ms P50 and about 0.33 ms P99 over calling the mock MCP server directly (`cargo test --release --test mcp -- --ignored --nocapture`).
 
-An A2A `message/send` through `/a2a/{agent}` adds 0.07 to 0.09 ms P50 and 0.21 to 0.24 ms P99 over calling the mock agent directly (3,000 calls, three runs; `cargo test --release --test a2a -- --ignored --nocapture`).
+An A2A `message/send` through `/a2a/{agent}` adds about 0.21 ms P50 and 0.26 to 0.31 ms P99 over calling the mock agent directly (3,000 calls; `cargo test --release --test a2a -- --ignored --nocapture`). The security hardening commit was measured A/B against the plain A2A commit in the same session: 0.21 / 0.31 ms vs 0.21 / 0.26 ms. An earlier run on a quieter host gave 0.08 / 0.22 ms.
+
+After the MCP hardening (batch caps, single-flight list refresh, cluster-synced call limiters), a tool call through `/mcp/{server}` measured 0.20 to 0.23 ms P50 and 0.31 to 0.38 ms P99 on the same host, within the range the pre-hardening build measured there (0.19 to 0.22 / 0.23 to 0.48 ms).
 
 Run with `KAPROXY_BENCH_REDIS=redis://127.0.0.1:6379` to benchmark with cluster sync running. A noisy host moves these numbers by about ±0.03 ms, so compare builds A/B in the same session.
 
