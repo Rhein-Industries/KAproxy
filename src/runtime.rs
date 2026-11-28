@@ -28,6 +28,7 @@ pub struct Runtime {
     pub defaults: Defaults,
     pub cache_store: crate::config::CacheStore,
     pub mcp: crate::mcp::McpHub,
+    pub a2a: crate::a2a::A2aHub,
 }
 
 fn default_base(k: ProviderKind, region: &str) -> String {
@@ -174,6 +175,7 @@ impl Runtime {
             defaults: cfg.defaults.clone(),
             cache_store: cfg.cache.clone(),
             mcp: crate::mcp::McpHub::build(cfg)?,
+            a2a: crate::a2a::A2aHub::build(cfg)?,
         })
     }
 

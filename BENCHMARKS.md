@@ -21,6 +21,8 @@ Target: under 1 ms added at P99.
 
 An MCP tool call through `/mcp/{server}` adds 0.15 to 0.18 ms P50 and about 0.33 ms P99 over calling the mock MCP server directly (`cargo test --release --test mcp -- --ignored --nocapture`).
 
+An A2A `message/send` through `/a2a/{agent}` adds 0.07 to 0.09 ms P50 and 0.21 to 0.24 ms P99 over calling the mock agent directly (3,000 calls, three runs; `cargo test --release --test a2a -- --ignored --nocapture`).
+
 Run with `KAPROXY_BENCH_REDIS=redis://127.0.0.1:6379` to benchmark with cluster sync running. A noisy host moves these numbers by about ±0.03 ms, so compare builds A/B in the same session.
 
 A cache hit takes 0.11 ms P50 and 0.26 ms P99 end to end, measured from the client with no upstream call (`cache_hit_latency` in the same file). That is faster than one direct request to the in-process mock.

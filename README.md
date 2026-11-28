@@ -12,6 +12,7 @@ A QoS-first AI API gateway in Rust. One static binary that sits between your app
 - **Observability**: Prometheus metrics, JSON logs, and OpenTelemetry traces over OTLP/HTTP with GenAI semantic-convention attributes. W3C `traceparent` is continued from the client and passed to the upstream.
 - **Cluster mode**: run any number of instances behind a load balancer. Token, request and dollar buckets are shared through Redis, and so are runtime keys and revocations. The request path never waits on Redis: a background sync reconciles every 100 ms by default. Budgets survive restarts, and if Redis goes away each instance keeps enforcing its local view.
 - **MCP gateway**: one Streamable HTTP endpoint (`/mcp`) that combines the tools of every upstream MCP server an app may use, named `server__tool`. Access is set per app with server lists, tool allow and deny globs and a tool-call rate limit. The gateway injects upstream credentials, manages upstream sessions, and records metrics, audit logs and `execute_tool` traces. It adds about 0.17 ms per tool call.
+- **A2A gateway**: Agent2Agent (JSON-RPC, protocol 0.3) agents behind `/a2a/{agent}`, with the same principals as the LLM and MCP paths. Agent cards are rewritten to point at the gateway, filtered by skill globs, and stripped of upstream security schemes. Task and context ids are HMAC-signed per app, so one app can never read, cancel or resubscribe to another app's tasks, on any instance. Streams are rewritten event by event without buffering. Push notifications are off unless an app opts in. It adds about 0.08 ms P50 per `message/send`.
 - **Adaptive capacity**: AIMD concurrency limits per pool that back off on 429/529s and timeouts, and request hedging for the interactive class.
 
 Design background: [concept doc](https://claude.ai/artifact/Prv5oqc5zgXmMvQnx76LDw).
@@ -53,6 +54,9 @@ curl localhost:8080/v1/messages -H "x-api-key: $KAPROXY_KEY" -H "anthropic-versi
 | `GET /v1/models` | Aliases this key may use (Anthropic shape if `anthropic-version` is sent) |
 | `POST /mcp` | MCP (Streamable HTTP, JSON-RPC) over all MCP servers the app may use; tools are `server__tool` |
 | `POST /mcp/{server}` | MCP for one server, with tool names unprefixed |
+| `GET /a2a` | Rewritten agent cards of every A2A agent the app may use (JSON array) |
+| `GET /a2a/{agent}`, `/a2a/{agent}/.well-known/agent-card.json` (and legacy `agent.json`) | One agent's rewritten card |
+| `POST /a2a/{agent}` | A2A JSON-RPC: `message/send`, `message/stream` (SSE), `tasks/get`, `tasks/cancel`, `tasks/resubscribe` (SSE), `tasks/pushNotificationConfig/*` |
 | `GET /metrics` | Prometheus metrics |
 | `GET /healthz` | Liveness |
 | `GET /admin/status` | Pools, targets (health, EWMA TTFT, quota), queues, tenant/app headroom |
@@ -108,6 +112,7 @@ See [`kaproxy.example.yaml`](kaproxy.example.yaml). The main pieces are:
 - `admin`: `keys` and `key_store`.
 - `cache`: `max_bytes` (default 256 MiB, LRU-evicted) and `max_entry_bytes` (default 4 MiB). This is fixed at startup, and entries survive reloads.
 - `mcp_servers`: name → `url` (Streamable HTTP endpoint), `token_env` (bearer token sent upstream), `headers`, `timeout_ms` and `tools_ttl_ms` (how long tool lists are cached). Apps opt in with `mcp: { servers: [github, docs] | ["*"], allow_tools: ["github__list_*"], deny_tools: ["*__delete_*"], calls_per_min: 60 }`.
+- `a2a_agents`: name → `url` (the agent's JSON-RPC endpoint), `card_url` (default `{origin}/.well-known/agent-card.json`), `token_env` (bearer token sent upstream), `headers` (values may use `${ENV_VAR}`), `timeout_ms` (default 300000; also the idle timeout of streams) and `card_ttl_ms` (default 300000). `a2a_gateway`: `public_url` for rewritten cards, `task_secret_env` (id-signing secret, at least 32 bytes) and `max_body_bytes` (default 4 MiB). Apps opt in with `a2a: { agents: [researcher] | ["*"], allow_skills: ["researcher__*"], deny_skills: ["*__admin_*"], calls_per_min: 60, allow_push_notifications: false }`.
 - `cluster`: `redis_url` (or `redis_url_env`; `rediss://` for TLS), `prefix`, `sync_interval_ms` (default 100) and `idle_after_s` (default 120; limiters unused that long are not synced). Read at startup.
 - `telemetry`: `otlp_endpoint` (an OTLP/HTTP collector such as `http://otel-collector:4318`; the standard `OTEL_EXPORTER_OTLP_*` variables also work), `service_name`, and `sample_ratio`. A sampled `traceparent` from the client is always kept. Spans carry `gen_ai.*` attributes plus tenant, app, class, target, queue time, cache result and outcome. Prompts and completions are never recorded.
 - `tls`: `cert`, `key`, and optional `client_ca` to accept client certificates. Clients without a certificate can still use keys or JWTs.
@@ -147,9 +152,31 @@ Point any MCP client at `https://gateway/mcp` with the app's key as a bearer tok
 
 Towards clients the gateway is stateless: it issues no `Mcp-Session-Id`, so any instance can serve any request. Towards each upstream it keeps one session. It initializes that session lazily, sends `Mcp-Session-Id` and `MCP-Protocol-Version`, starts a new session on a 404, and reads both JSON and SSE responses. Each call produces an `execute_tool` span (`gen_ai.tool.name`, `mcp.server`), a `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}` count, and an audit log line that names the tool and records no arguments.
 
+## A2A gateway
+
+```yaml
+a2a_agents:
+  researcher: { url: "http://researcher:9000/a2a", token_env: RESEARCHER_TOKEN }
+a2a_gateway: { public_url: "https://gateway.example.com", task_secret_env: KAPROXY_A2A_SECRET }
+tenants:
+  - id: acme
+    apps:
+      - id: agent
+        keys: [{ key_env: AGENT_KEY }]
+        a2a: { agents: ["*"], deny_skills: ["*__admin_*"], calls_per_min: 120 }
+```
+
+Point any A2A client at `https://gateway.example.com/a2a/researcher` (or discover agents with `GET /a2a`) and use the app's key or JWT as a bearer token. Card endpoints need the same credentials, because each card is filtered for the caller. The upstream card is cached for `card_ttl_ms`, and a stale card is served while the upstream is down. The rewritten card has `url` and `additionalInterfaces` set to the gateway, `securitySchemes`/`security` replaced by one HTTP bearer scheme, `signatures` and the authenticated extended card removed, `capabilities.pushNotifications` turned off for apps without push access, and only the skills whose `agent__skill` id passes `deny_skills` then `allow_skills`. An agent whose every skill is denied is invisible (404), and calls to it are refused. A2A messages do not name a skill, so skill policy filters discovery and gates the agent as a whole. It does not limit what a message may ask for.
+
+`POST /a2a/{agent}` accepts one JSON-RPC request. Methods other than the ones listed above (including `agent/getAuthenticatedExtendedCard`) get `-32601`. Push notification configs, either the `tasks/pushNotificationConfig/*` methods or `configuration.pushNotificationConfig` on `message/send`, make the upstream call an arbitrary URL. They return `-32003` unless the app sets `allow_push_notifications: true`. Every forwarded call takes one token from the app's `calls_per_min` bucket. Calls refused by policy do not count. A limited call gets HTTP 429 with `retry-after`. Upstream credentials are added by the gateway. The client's `Authorization` header is never forwarded, and upstream errors are reported without URLs or response bodies.
+
+**Task isolation** is stateless, so it works on every cluster instance without shared storage. Each task id and context id the gateway returns is the upstream id plus `~` and a 128-bit truncated HMAC-SHA256 over the id kind, `tenant/app`, agent and upstream id, keyed by `a2a_gateway.task_secret_env`. Ids are rewritten in `Task`, `Message`, `status-update` and `artifact-update` results, in nested `status.message` and `history[]`, in `referenceTaskIds`, in push configs, and in every SSE event of a stream. Incoming `taskId`, `id` and `referenceTaskIds` must carry a valid signature for the calling app and agent. Otherwise the gateway answers `-32001` (task not found) and the upstream never sees the request. A `contextId` the client made up itself is forwarded as `{id}@{per-app scope}`, so two apps that pick the same context id never share a context. Without `task_secret_env`, a random secret is generated per process: ids then stop working after a restart and on other instances, so set the same secret on all instances in a cluster.
+
+Each call produces an `invoke_agent {agent}` span (`gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `a2a.method`, `error.type`) that covers the whole stream, `kaproxy_a2a_requests_total{tenant,app,agent,method,outcome}` and `kaproxy_a2a_request_duration_seconds{agent,method}`, and an audit log line `a2a call` with tenant, app, key, agent, method, outcome and duration. Messages are never logged. Outcomes are `ok`, `agent_error` (JSON-RPC error from the agent), `denied`, `task_not_found`, `rate_limited`, `invalid`, `unsupported`, `too_large`, `upstream_error`, `timeout` and `client_closed`.
+
 ## Metrics
 
-`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`, `kaproxy_cluster_sync_seconds`, `kaproxy_cluster_sync_errors_total`, `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}`, `kaproxy_mcp_call_duration_seconds{server}`.
+`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`, `kaproxy_cluster_sync_seconds`, `kaproxy_cluster_sync_errors_total`, `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}`, `kaproxy_mcp_call_duration_seconds{server}`, `kaproxy_a2a_requests_total{tenant,app,agent,method,outcome}`, `kaproxy_a2a_request_duration_seconds{agent,method}`.
 
 ## Defaults chosen for the concept doc's open questions
 
@@ -181,7 +208,8 @@ These were picked so the work could start. Each is easy to revisit.
 | Gemini, Azure OpenAI, Bedrock providers; Gemini client API; embeddings/Responses/count_tokens passthrough (phase 3) | Done. Vertex AI (OAuth service accounts) is not built yet. |
 | Redis-backed cluster: shared buckets, budgets and runtime keys (phase 3) | Done. Concurrency caps, circuit breakers and the response cache stay per instance. |
 | MCP gateway: tool aggregation, per-tool auth, rate limits (phase 3) | Done. Resource and prompt aggregation and server-initiated streams (`GET /mcp`) are not built yet. |
-| A2A, realtime voice (phase 3) | Not built |
+| A2A gateway: card rewriting, skill filtering, signed task isolation, streaming (phase 3) | Done for the JSON-RPC transport. gRPC and HTTP+JSON transports and the authenticated extended card are not proxied. |
+| Realtime voice (phase 3) | Not built |
 
 Known limitations:
 

@@ -100,7 +100,18 @@ pub fn reload(s: &AppState) -> anyhow::Result<()> {
 
 pub fn router(state: Arc<AppState>) -> Router {
     let limit = state.runtime.load().defaults.max_body_bytes;
+    let a2a_limit = state.runtime.load().a2a.max_body_bytes;
+    let a2a_card = get(crate::a2a::card);
     Router::new()
+        .route("/a2a", get(crate::a2a::list))
+        .route(
+            "/a2a/{agent}",
+            get(crate::a2a::card)
+                .post(crate::a2a::post)
+                .layer(DefaultBodyLimit::max(a2a_limit)),
+        )
+        .route("/a2a/{agent}/.well-known/agent-card.json", a2a_card.clone())
+        .route("/a2a/{agent}/.well-known/agent.json", a2a_card)
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/mcp", post(crate::mcp::handle).get(crate::mcp::no_stream))
