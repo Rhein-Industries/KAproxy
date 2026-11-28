@@ -55,8 +55,37 @@ async fn mcp_server(State(m): State<Mcp>, headers: HeaderMap, body: axum::body::
     m.calls.lock().push((headers.clone(), v.clone()));
     let p = &v["params"];
     let result = match method.as_str() {
-        "initialize" => {
+        "initialize" if m.sse => {
             json!({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock"}})
+        }
+        "initialize" => {
+            json!({"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "prompts": {}, "resources": {}}, "serverInfo": {"name": "mock"}})
+        }
+        "prompts/list" => match p["cursor"].as_str() {
+            None => {
+                json!({"prompts": [{"name": "review", "arguments": [{"name": "who"}]}], "nextCursor": "p2"})
+            }
+            Some(_) => json!({"prompts": [{"name": "secret_prompt"}]}),
+        },
+        "prompts/get" => json!({"messages": [
+            {"role": "user", "content": {"type": "text", "text": format!("{}:{}", p["name"].as_str().unwrap(), p["arguments"])}},
+            {"role": "user", "content": {"type": "resource", "resource": {"uri": "repo://x/README.md", "text": "hi"}}},
+        ]}),
+        "resources/list" => match p["cursor"].as_str() {
+            None => {
+                json!({"resources": [{"uri": "repo://x/README.md", "name": "readme"}], "nextCursor": "r2"})
+            }
+            Some(_) => json!({"resources": [{"uri": "secret://token", "name": "token"}]}),
+        },
+        "resources/templates/list" => json!({"resourceTemplates": [
+            {"uriTemplate": "repo://{owner}/{name}/README.md", "name": "readme"},
+            {"uriTemplate": "secret://{id}", "name": "secret"},
+        ]}),
+        "resources/read" if p["uri"] == "repo://big" => {
+            json!({"contents": [{"uri": "repo://big", "text": "x".repeat(10_000)}]})
+        }
+        "resources/read" => {
+            json!({"contents": [{"uri": p["uri"], "text": format!("read:{}", p["uri"].as_str().unwrap())}]})
         }
         "tools/list" if m.sse => {
             json!({"tools": [{"name": "search", "inputSchema": {"type": "object"}}]})
@@ -71,7 +100,10 @@ async fn mcp_server(State(m): State<Mcp>, headers: HeaderMap, body: axum::body::
         },
         "tools/call" => {
             let bad = p["arguments"]["q"] == "bad";
-            json!({"content": [{"type": "text", "text": format!("{}:{}", p["name"].as_str().unwrap(), p["arguments"])}], "isError": bad})
+            json!({"content": [
+                {"type": "text", "text": format!("{}:{}", p["name"].as_str().unwrap(), p["arguments"])},
+                {"type": "resource_link", "uri": "repo://x/README.md", "name": "readme"},
+            ], "isError": bad})
         }
         _ => return axum::Json(
             json!({"jsonrpc": "2.0", "id": v["id"], "error": {"code": -32601, "message": "nope"}}),
@@ -111,11 +143,15 @@ async fn spawn_mcp(sse: bool) -> (String, Mcp) {
 }
 
 async fn setup() -> (Gateway, Mcp, Mcp) {
+    setup_with("").await
+}
+
+async fn setup_with(extra: &str) -> (Gateway, Mcp, Mcp) {
     unsafe { std::env::set_var("KAP_T_GH_TOKEN", "ghtoken") };
     let (gh_url, gh) = spawn_mcp(false).await;
     let (docs_url, docs) = spawn_mcp(true).await;
     let gw = gateway(&format!(
-        r#"
+        r#"{extra}
 providers: {{ o: {{ kind: openai, base_url: "http://127.0.0.1:1" }} }}
 models: {{ m: {{ targets: [{{ provider: o, model: x }}] }} }}
 mcp_servers:
@@ -126,7 +162,13 @@ tenants:
     apps:
       - id: agent
         keys: [{{ id: k, key: agent-key }}]
-        mcp: {{ servers: ["*"], deny_tools: ["*__delete_*"], calls_per_min: 5 }}
+        mcp: {{ servers: ["*"], deny_tools: ["*__delete_*"], deny_prompts: ["*__secret_*"], deny_resources: ["gh__secret://*"], calls_per_min: 5 }}
+      - id: reader
+        keys: [{{ id: k, key: reader-key }}]
+        mcp: {{ servers: [gh], allow_prompts: ["gh__review"], allow_resources: ["gh__repo://*"], calls_per_min: 4 }}
+      - id: noprompts
+        keys: [{{ id: k, key: noprompts-key }}]
+        mcp: {{ servers: [gh], deny_prompts: ["*"] }}
       - id: docsonly
         keys: [{{ id: k, key: docs-key }}]
         mcp: {{ servers: [docs] }}
@@ -412,4 +454,315 @@ async fn tool_call_overhead() {
         p(&g, 0.5).saturating_sub(p(&d, 0.5)),
         p(&g, 0.99).saturating_sub(p(&d, 0.99))
     );
+}
+
+fn req(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+fn field<'a>(v: &'a Value, list: &str, f: &str) -> Vec<&'a str> {
+    let mut out: Vec<&str> = v["result"][list]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {list}: {v}"))
+        .iter()
+        .map(|t| t[f].as_str().unwrap())
+        .collect();
+    out.sort();
+    out
+}
+
+fn upstream_calls(m: &Mcp, method: &str) -> Vec<Value> {
+    m.calls
+        .lock()
+        .iter()
+        .filter(|(_, b)| b["method"] == method)
+        .map(|(_, b)| b["params"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn aggregates_prompts_and_resources() {
+    let (gw, gh, docs) = setup().await;
+    let init = req(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t"}}),
+    );
+
+    // Capabilities: advertised only when an allowed server offers them and policy permits.
+    let (_, v) = rpc(&gw, "/mcp", "agent-key", init.clone()).await;
+    let caps = &v["result"]["capabilities"];
+    assert!(
+        caps["prompts"].is_object() && caps["resources"].is_object(),
+        "{v}"
+    );
+    assert_eq!(caps["resources"]["subscribe"], false);
+    let (_, v) = rpc(&gw, "/mcp", "docs-key", init.clone()).await;
+    let caps = &v["result"]["capabilities"];
+    assert!(caps["tools"].is_object());
+    assert!(
+        caps.get("prompts").is_none() && caps.get("resources").is_none(),
+        "{v}"
+    );
+    let (_, v) = rpc(&gw, "/mcp/gh", "noprompts-key", init).await;
+    let caps = &v["result"]["capabilities"];
+    assert!(
+        caps.get("prompts").is_none() && caps["resources"].is_object(),
+        "{v}"
+    );
+
+    // prompts/list: all pages, prefixed, denied prompt filtered; docs is not asked (no capability).
+    let (_, v) = rpc(&gw, "/mcp", "agent-key", req(2, "prompts/list", json!({}))).await;
+    assert_eq!(field(&v, "prompts", "name"), ["gh__review"]);
+    assert_eq!(v["result"]["prompts"][0]["arguments"][0]["name"], "who");
+    assert!(upstream_calls(&docs, "prompts/list").is_empty());
+    assert!(upstream_calls(&docs, "resources/list").is_empty());
+
+    // prompts/get routes by prefix, strips it, and namespaces embedded resources.
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        req(
+            3,
+            "prompts/get",
+            json!({"name": "gh__review", "arguments": {"who": "ann"}}),
+        ),
+    )
+    .await;
+    let ms = &v["result"]["messages"];
+    assert_eq!(ms[0]["content"]["text"], "review:{\"who\":\"ann\"}", "{v}");
+    assert_eq!(
+        ms[1]["content"]["resource"]["uri"],
+        "kaproxy://gh/repo://x/README.md"
+    );
+    assert_eq!(upstream_calls(&gh, "prompts/get")[0]["name"], "review");
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        req(4, "prompts/get", json!({"name": "gh__secret_prompt"})),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32001);
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        req(5, "prompts/get", json!({"name": "review"})),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32602);
+    assert_eq!(upstream_calls(&gh, "prompts/get").len(), 1);
+
+    // Resources and templates: namespaced URIs, denied resource filtered.
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        req(6, "resources/list", json!({})),
+    )
+    .await;
+    assert_eq!(
+        field(&v, "resources", "uri"),
+        ["kaproxy://gh/repo://x/README.md"]
+    );
+    let listed = v["result"]["resources"][0]["uri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        req(7, "resources/templates/list", json!({})),
+    )
+    .await;
+    assert_eq!(
+        field(&v, "resourceTemplates", "uriTemplate"),
+        ["kaproxy://gh/repo://{owner}/{name}/README.md"]
+    );
+
+    // Round trip: a listed URI and an expanded template both route back to the original.
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        req(8, "resources/read", json!({"uri": listed})),
+    )
+    .await;
+    assert_eq!(v["result"]["contents"][0]["uri"], listed, "{v}");
+    assert_eq!(
+        v["result"]["contents"][0]["text"],
+        "read:repo://x/README.md"
+    );
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        req(
+            9,
+            "resources/read",
+            json!({"uri": "kaproxy://gh/repo://a/b%2Fc/README.md?x=1#f"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        v["result"]["contents"][0]["text"],
+        "read:repo://a/b%2Fc/README.md?x=1#f"
+    );
+    // Denied, unnamespaced, unknown server: never reach an upstream.
+    let before = upstream_calls(&gh, "resources/read").len();
+    for (uri, code) in [
+        ("kaproxy://gh/secret://token", -32001),
+        ("repo://x/README.md", -32602),
+        ("kaproxy://nope/repo://x", -32602),
+        ("kaproxy://gh", -32602),
+    ] {
+        let (_, v) = rpc(
+            &gw,
+            "/mcp",
+            "agent-key",
+            req(10, "resources/read", json!({"uri": uri})),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], code, "{uri}: {v}");
+    }
+    assert_eq!(upstream_calls(&gh, "resources/read").len(), before);
+
+    // tools/call results: resource links are namespaced too.
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        call(11, "gh__list_issues", json!({})),
+    )
+    .await;
+    assert_eq!(
+        v["result"]["content"][1]["uri"],
+        "kaproxy://gh/repo://x/README.md"
+    );
+
+    // Subscriptions are not offered.
+    let (_, v) = rpc(
+        &gw,
+        "/mcp",
+        "agent-key",
+        req(12, "resources/subscribe", json!({"uri": listed})),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn single_server_prompts_and_resources_with_allow_lists() {
+    let (gw, gh, _) = setup().await;
+    // Unprefixed names and original URIs; allow globs filter lists.
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(1, "prompts/list", json!({})),
+    )
+    .await;
+    assert_eq!(field(&v, "prompts", "name"), ["review"]);
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(2, "resources/list", json!({})),
+    )
+    .await;
+    assert_eq!(field(&v, "resources", "uri"), ["repo://x/README.md"]);
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(3, "resources/templates/list", json!({})),
+    )
+    .await;
+    assert_eq!(
+        field(&v, "resourceTemplates", "uriTemplate"),
+        ["repo://{owner}/{name}/README.md"]
+    );
+
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(4, "prompts/get", json!({"name": "review"})),
+    )
+    .await;
+    assert_eq!(
+        v["result"]["messages"][1]["content"]["resource"]["uri"],
+        "repo://x/README.md"
+    );
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(5, "resources/read", json!({"uri": "repo://x/README.md"})),
+    )
+    .await;
+    assert_eq!(v["result"]["contents"][0]["uri"], "repo://x/README.md");
+
+    // Not on the allow lists: refused before the upstream.
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(6, "prompts/get", json!({"name": "secret_prompt"})),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32001);
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(7, "resources/read", json!({"uri": "secret://token"})),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32001);
+    assert_eq!(upstream_calls(&gh, "prompts/get").len(), 1);
+    assert_eq!(upstream_calls(&gh, "resources/read").len(), 1);
+
+    // The aggregated endpoint applies the same policy, with names prefixed.
+    let (_, v) = rpc(&gw, "/mcp", "reader-key", req(8, "prompts/list", json!({}))).await;
+    assert_eq!(field(&v, "prompts", "name"), ["gh__review"]);
+
+    // calls_per_min: 4 shared by prompts/get and resources/read; two used, denials free.
+    let mut codes = Vec::new();
+    for i in 0..3 {
+        let (_, v) = rpc(
+            &gw,
+            "/mcp/gh",
+            "reader-key",
+            req(20 + i, "resources/read", json!({"uri": "repo://y"})),
+        )
+        .await;
+        codes.push(v["error"]["code"].as_i64().unwrap_or(0));
+    }
+    assert_eq!(codes, [0, 0, -32002]);
+}
+
+#[tokio::test]
+async fn upstream_responses_are_size_limited() {
+    let (gw, _, _) = setup_with("defaults: { max_body_bytes: 4096 }").await;
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(1, "resources/read", json!({"uri": "repo://big"})),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], -32603, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("exceeds"));
+    let (_, v) = rpc(
+        &gw,
+        "/mcp/gh",
+        "reader-key",
+        req(2, "resources/read", json!({"uri": "repo://small"})),
+    )
+    .await;
+    assert_eq!(v["result"]["contents"][0]["text"], "read:repo://small");
 }

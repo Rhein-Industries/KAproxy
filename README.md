@@ -11,7 +11,7 @@ A QoS-first AI API gateway in Rust. One static binary that sits between your app
 - **Response cache**: exact-match cache per model alias, scoped to the tenant, the app or globally, for streamed and non-streamed responses. A hit is replayed byte for byte, costs no budget and takes about 0.1 ms.
 - **Observability**: Prometheus metrics, JSON logs, and OpenTelemetry traces over OTLP/HTTP with GenAI semantic-convention attributes. W3C `traceparent` is continued from the client and passed to the upstream.
 - **Cluster mode**: run any number of instances behind a load balancer. Token, request and dollar buckets are shared through Redis, and so are runtime keys and revocations. The request path never waits on Redis: a background sync reconciles every 100 ms by default. Budgets survive restarts, and if Redis goes away each instance keeps enforcing its local view.
-- **MCP gateway**: one Streamable HTTP endpoint (`/mcp`) that combines the tools of every upstream MCP server an app may use, named `server__tool`. Access is set per app with server lists, tool allow and deny globs and a tool-call rate limit. The gateway injects upstream credentials, manages upstream sessions, and records metrics, audit logs and `execute_tool` traces. It adds about 0.17 ms per tool call.
+- **MCP gateway**: one Streamable HTTP endpoint (`/mcp`) that combines the tools, prompts and resources of every upstream MCP server an app may use, with tools and prompts named `server__name` and resource URIs namespaced as `kaproxy://server/<uri>`. Access is set per app with server lists, allow and deny globs for tools, prompts and resources, and a call rate limit. The gateway injects upstream credentials, manages upstream sessions, and records metrics, audit logs and `execute_tool` traces. It adds about 0.17 ms per tool call.
 - **Adaptive capacity**: AIMD concurrency limits per pool that back off on 429/529s and timeouts, and request hedging for the interactive class.
 
 Design background: [concept doc](https://claude.ai/artifact/Prv5oqc5zgXmMvQnx76LDw).
@@ -51,8 +51,8 @@ curl localhost:8080/v1/messages -H "x-api-key: $KAPROXY_KEY" -H "anthropic-versi
 | `POST /v1/embeddings`, `/v1/responses`, `/v1/completions` | OpenAI passthrough to OpenAI-family targets (OpenAI, Azure, compatible servers); usage is metered |
 | `POST /v1/messages/count_tokens` | Anthropic passthrough to Anthropic targets |
 | `GET /v1/models` | Aliases this key may use (Anthropic shape if `anthropic-version` is sent) |
-| `POST /mcp` | MCP (Streamable HTTP, JSON-RPC) over all MCP servers the app may use; tools are `server__tool` |
-| `POST /mcp/{server}` | MCP for one server, with tool names unprefixed |
+| `POST /mcp` | MCP (Streamable HTTP, JSON-RPC) over all MCP servers the app may use; tools and prompts are `server__name`, resources `kaproxy://server/<uri>` |
+| `POST /mcp/{server}` | MCP for one server, with names and URIs unprefixed |
 | `GET /metrics` | Prometheus metrics |
 | `GET /healthz` | Liveness |
 | `GET /admin/status` | Pools, targets (health, EWMA TTFT, quota), queues, tenant/app headroom |
@@ -107,7 +107,7 @@ See [`kaproxy.example.yaml`](kaproxy.example.yaml). The main pieces are:
 - `tenants[]` and `tenants[].apps[]`: `limits` (`tokens_per_min`, `requests_per_min`, `max_concurrency`, `usd_per_day`, `usd_per_month`). Apps also have `class`, `allow_models`, `end_user_limits`, `policy`, `auth` (`{type: jwt, issuer, audience, jwks_url | hs256_secret_env, user_claim}` or `{type: mtls, subjects}`) and `keys` (`sha256`, or `key` / `key_env` for development; optional `expires_at` and `allow_models`).
 - `admin`: `keys` and `key_store`.
 - `cache`: `max_bytes` (default 256 MiB, LRU-evicted) and `max_entry_bytes` (default 4 MiB). This is fixed at startup, and entries survive reloads.
-- `mcp_servers`: name → `url` (Streamable HTTP endpoint), `token_env` (bearer token sent upstream), `headers`, `timeout_ms` and `tools_ttl_ms` (how long tool lists are cached). Apps opt in with `mcp: { servers: [github, docs] | ["*"], allow_tools: ["github__list_*"], deny_tools: ["*__delete_*"], calls_per_min: 60 }`.
+- `mcp_servers`: name → `url` (Streamable HTTP endpoint), `token_env` (bearer token sent upstream), `headers`, `timeout_ms` and `tools_ttl_ms` (how long tool, prompt, resource and template lists are cached). Apps opt in with `mcp: { servers: [github, docs] | ["*"], allow_tools: ["github__list_*"], deny_tools: ["*__delete_*"], allow_prompts: [], deny_prompts: [], allow_resources: ["docs__file:///public/*"], deny_resources: [], calls_per_min: 60 }`. Empty allow lists allow everything on the app's servers; deny globs are checked first. Tool and prompt globs match `server__name`; resource globs match `server__<original upstream URI>`. `calls_per_min` covers `tools/call`, `prompts/get` and `resources/read` together.
 - `cluster`: `redis_url` (or `redis_url_env`; `rediss://` for TLS), `prefix`, `sync_interval_ms` (default 100) and `idle_after_s` (default 120; limiters unused that long are not synced). Read at startup.
 - `telemetry`: `otlp_endpoint` (an OTLP/HTTP collector such as `http://otel-collector:4318`; the standard `OTEL_EXPORTER_OTLP_*` variables also work), `service_name`, and `sample_ratio`. A sampled `traceparent` from the client is always kept. Spans carry `gen_ai.*` attributes plus tenant, app, class, target, queue time, cache result and outcome. Prompts and completions are never recorded.
 - `tls`: `cert`, `key`, and optional `client_ca` to accept client certificates. Clients without a certificate can still use keys or JWTs.
@@ -140,16 +140,27 @@ tenants:
     apps:
       - id: agent
         keys: [{ key_env: AGENT_KEY }]
-        mcp: { servers: ["*"], deny_tools: ["*__delete_*"], calls_per_min: 120 }
+        mcp:
+          servers: ["*"]
+          deny_tools: ["*__delete_*"]
+          deny_prompts: ["*__admin_*"]
+          deny_resources: ["docs__file:///internal/*"]
+          calls_per_min: 120
 ```
 
-Point any MCP client at `https://gateway/mcp` with the app's key as a bearer token. The gateway handles `initialize`, `ping`, `tools/list` and `tools/call`. `tools/list` queries every allowed server concurrently and follows pagination. Results are cached for `tools_ttl_ms`, and a server that fails is skipped rather than failing the whole list. `tools/call` checks the deny globs, then the allow globs, then the rate limit, and forwards the call with the original tool name. A tool that is not allowed returns JSON-RPC error `-32001`, and a rate-limited call returns `-32002` with `retry_after_ms`. Calls the policy refuses never reach the upstream. Resources and prompts are not aggregated yet; their list methods return empty lists.
+Point any MCP client at `https://gateway/mcp` with the app's key as a bearer token. The gateway handles `initialize`, `ping`, `tools/list` and `tools/call`. `tools/list` queries every allowed server concurrently and follows pagination. Results are cached for `tools_ttl_ms`, and a server that fails is skipped rather than failing the whole list. `tools/call` checks the deny globs, then the allow globs, then the rate limit, and forwards the call with the original tool name. A tool that is not allowed returns JSON-RPC error `-32001`, and a rate-limited call returns `-32002` with `retry_after_ms`. Calls the policy refuses never reach the upstream.
 
-Towards clients the gateway is stateless: it issues no `Mcp-Session-Id`, so any instance can serve any request. Towards each upstream it keeps one session. It initializes that session lazily, sends `Mcp-Session-Id` and `MCP-Protocol-Version`, starts a new session on a 404, and reads both JSON and SSE responses. Each call produces an `execute_tool` span (`gen_ai.tool.name`, `mcp.server`), a `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}` count, and an audit log line that names the tool and records no arguments.
+Prompts and resources follow the same model. `prompts/list`, `resources/list` and `resources/templates/list` aggregate all allowed servers concurrently, follow upstream pagination, cache per server for `tools_ttl_ms`, filter by the app's globs, and return one page. Servers that do not advertise the `prompts` or `resources` capability are not asked. `prompts/get` routes `server__prompt` to its server with the prefix stripped. `initialize` advertises `prompts` and `resources` only when an allowed server offers them (or did not answer within 3 s) and the app does not deny them all with `"*"`.
+
+On the aggregated endpoint a resource URI becomes `kaproxy://{server}/{original uri}`, with the original URI kept verbatim after the first `/`, for example `kaproxy://docs/file:///guide.md`. `resources/read` strips the prefix up to that `/` and forwards the rest unchanged, so the mapping is exact for any URI, including ones with `%`-escapes, `?` or `#`. Resource templates get the same literal prefix (`kaproxy://docs/file:///{path}`), so a client that expands one gets a URI that routes back correctly. Returned `contents[].uri`, embedded `resource` blocks and `resource_link` blocks in tool results and prompt messages are rewritten the same way. A URI without the prefix, or with an unknown server, returns `-32602`. On `/mcp/{server}` URIs are passed through unchanged. Resource globs match `server__<original uri>`, such as `docs__file:///internal/*`, and also filter templates by their `uriTemplate`; reads are always checked against the concrete URI. `resources/subscribe` and `unsubscribe` return method-not-found (`-32601`), because the gateway has no server-initiated stream, and the `resources` capability says `subscribe: false`.
+
+Upstream responses are capped at `defaults.max_body_bytes` (32 MiB by default) for both JSON and SSE bodies; a larger response fails with `-32603`.
+
+Towards clients the gateway is stateless: it issues no `Mcp-Session-Id`, so any instance can serve any request. Towards each upstream it keeps one session. It initializes that session lazily, sends `Mcp-Session-Id` and `MCP-Protocol-Version`, starts a new session on a 404, and reads both JSON and SSE responses. Each tool call produces an `execute_tool` span (`gen_ai.tool.name`, `mcp.server`, `mcp.method.name`), a `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}` count, and an audit log line that names the tool and records no arguments. `prompts/get` produces a `prompts/get server__prompt` span (`gen_ai.prompt.name`), `kaproxy_mcp_prompt_gets_total{tenant,app,server,prompt,outcome}` and an audit line without arguments. `resources/read` produces a `resources/read server` span (`mcp.resource.uri`), `kaproxy_mcp_resource_reads_total{tenant,app,server,outcome}` (no URI label) and an audit line that records the URI. `kaproxy_mcp_call_duration_seconds{server,method}` times all three.
 
 ## Metrics
 
-`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`, `kaproxy_cluster_sync_seconds`, `kaproxy_cluster_sync_errors_total`, `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}`, `kaproxy_mcp_call_duration_seconds{server}`.
+`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`, `kaproxy_cluster_sync_seconds`, `kaproxy_cluster_sync_errors_total`, `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}`, `kaproxy_mcp_prompt_gets_total{tenant,app,server,prompt,outcome}`, `kaproxy_mcp_resource_reads_total{tenant,app,server,outcome}`, `kaproxy_mcp_call_duration_seconds{server,method}`.
 
 ## Defaults chosen for the concept doc's open questions
 
@@ -180,7 +191,7 @@ These were picked so the work could start. Each is easy to revisit.
 | JWT/OIDC, mTLS (incl. SPIFFE IDs), CEL policies, key expiry and scopes, end-user limits, admin API (phase 2/3) | Done |
 | Gemini, Azure OpenAI, Bedrock providers; Gemini client API; embeddings/Responses/count_tokens passthrough (phase 3) | Done. Vertex AI (OAuth service accounts) is not built yet. |
 | Redis-backed cluster: shared buckets, budgets and runtime keys (phase 3) | Done. Concurrency caps, circuit breakers and the response cache stay per instance. |
-| MCP gateway: tool aggregation, per-tool auth, rate limits (phase 3) | Done. Resource and prompt aggregation and server-initiated streams (`GET /mcp`) are not built yet. |
+| MCP gateway: tool, prompt and resource aggregation, per-item auth, rate limits (phase 3) | Done. Server-initiated streams (`GET /mcp`), resource subscriptions and `listChanged` notifications are not built yet. |
 | A2A, realtime voice (phase 3) | Not built |
 
 Known limitations:
