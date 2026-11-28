@@ -51,6 +51,8 @@ curl localhost:8080/v1/messages -H "x-api-key: $KAPROXY_KEY" -H "anthropic-versi
 | `POST /v1/embeddings`, `/v1/responses`, `/v1/completions` | OpenAI passthrough to OpenAI-family targets (OpenAI, Azure, compatible servers); usage is metered |
 | `POST /v1/messages/count_tokens` | Anthropic passthrough to Anthropic targets |
 | `GET /v1/models` | Aliases this key may use (Anthropic shape if `anthropic-version` is sent) |
+| `GET /v1/realtime?model={alias}` | OpenAI Realtime over WebSocket, to OpenAI and Azure OpenAI targets. Key as bearer, `x-api-key`, or the browser subprotocol `openai-insecure-api-key.<key>` |
+| `GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | Gemini Live over WebSocket (also `v1alpha`), to Gemini targets. Key as `?key=`, `x-goog-api-key` or bearer; the alias is `setup.model` (`models/{alias}`) |
 | `POST /mcp` | MCP (Streamable HTTP, JSON-RPC) over all MCP servers the app may use; tools are `server__tool` |
 | `POST /mcp/{server}` | MCP for one server, with tool names unprefixed |
 | `GET /metrics` | Prometheus metrics |
@@ -114,6 +116,7 @@ See [`kaproxy.example.yaml`](kaproxy.example.yaml). The main pieces are:
 
 CEL rules see `request` (`model`, `max_tokens`, `stream`, `tools`, `bytes`, `messages`, `user`) and `principal` (`tenant`, `app`, `key`, `class`, `end_user`, `via`). For example: `principal.class == 'batch' || request.max_tokens <= 4096`.
 - `qos.classes`: `weight` and `max_queue_ms` per class.
+- `realtime`: `max_session_secs` (default 3600), `idle_timeout_secs` (default 600, 0 = never), `estimate_tokens` (default 8192, reserved when a session opens) and `setup_timeout_ms` (default 10000, Gemini Live only). Prices take `audio_input_per_mtok` and `audio_output_per_mtok` for realtime audio tokens (default: the text prices).
 
 ## Cluster mode
 
@@ -147,9 +150,25 @@ Point any MCP client at `https://gateway/mcp` with the app's key as a bearer tok
 
 Towards clients the gateway is stateless: it issues no `Mcp-Session-Id`, so any instance can serve any request. Towards each upstream it keeps one session. It initializes that session lazily, sends `Mcp-Session-Id` and `MCP-Protocol-Version`, starts a new session on a 404, and reads both JSON and SSE responses. Each call produces an `execute_tool` span (`gen_ai.tool.name`, `mcp.server`), a `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}` count, and an audit log line that names the tool and records no arguments.
 
+## Realtime voice
+
+```sh
+# OpenAI SDK / any Realtime client: point the WebSocket URL at the gateway.
+wscat -c "ws://localhost:8080/v1/realtime?model=voice" -H "Authorization: Bearer $KAPROXY_KEY"
+# Gemini Live: ws://localhost:8080/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$KAPROXY_KEY
+```
+
+A realtime session runs the same pipeline as an HTTP request, once, when it opens: authentication, allowed models and policy, admission (one request, `realtime.estimate_tokens` reserved against the token and dollar buckets, and a concurrency slot held for the whole session), QoS scheduling (with `max_inflight`, a session holds one pool slot until it ends, and new sessions queue by class), `degrade_to` on budget, and routing with failover over the upstream WebSocket handshake. For OpenAI Realtime, rejections are plain HTTP errors before the upgrade (401, 403, 404, 429 with `retry-after`, 503) and the 101 response carries `x-kaproxy-target`, `-class`, `-attempts` and `-queue-ms`. Gemini Live names the model in its first message, so after authentication the gateway upgrades, reads `setup`, and reports later failures as a close frame (1008 policy, 1013 try again later, 1011 upstream error) with the reason.
+
+Frames are then relayed unchanged in both directions; only the Gemini `setup.model` is rewritten to the target model. Provider keys are injected upstream and the client's key never leaves the gateway. Pings are answered on each hop and not forwarded.
+
+Usage is metered live from upstream events: `response.done` usage for OpenAI, and `usageMetadata` per turn (committed at `turnComplete`) for Gemini, including audio and cached tokens. Audio deltas are recognised from their first 256 bytes (OpenAI) or last 2 KB (Gemini) and never parsed, so metering costs almost nothing per frame. Once live usage passes the session's reservation it is charged to the buckets as it accrues, and when a dollar budget (`usd_per_day` / `usd_per_month`) runs out mid-session the gateway forwards the frame that used it up, sends an OpenAI `error` event with code `budget_exhausted`, and closes with 1008. A session ends with code 1008 after `max_session_secs` and with 1000 after `idle_timeout_secs` without messages. When it ends, the buckets settle to actual usage (the reservation is kept if a turn was cut off before upstream reported its usage), and one log line and the usual request, token (`kind` adds `audio_input` and `audio_output`) and cost metrics are recorded.
+
+Not translated: an OpenAI Realtime client cannot be served by a Gemini target or the reverse.
+
 ## Metrics
 
-`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`, `kaproxy_cluster_sync_seconds`, `kaproxy_cluster_sync_errors_total`, `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}`, `kaproxy_mcp_call_duration_seconds{server}`.
+`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`, `kaproxy_cluster_sync_seconds`, `kaproxy_cluster_sync_errors_total`, `kaproxy_mcp_calls_total{tenant,app,server,tool,outcome}`, `kaproxy_mcp_call_duration_seconds{server}`, `kaproxy_realtime_sessions_total{protocol,outcome}`, `kaproxy_realtime_sessions_active{protocol}`, `kaproxy_realtime_session_seconds{protocol}`, `kaproxy_realtime_messages_total{protocol,direction}`.
 
 ## Defaults chosen for the concept doc's open questions
 
@@ -159,7 +178,7 @@ These were picked so the work could start. Each is easy to revisit.
 |---|---|
 | Where does it run first? | Self-hosted single binary on a VM or laptop; the Dockerfile builds a distroless image that also runs on Kubernetes. No Helm chart yet. |
 | Providers on day one? | OpenAI (and compatible servers), Anthropic, Gemini, Azure OpenAI and Bedrock (Anthropic models). The Responses API and embeddings are passthrough only. Vertex comes later. |
-| Realtime voice in v1? | No, deferred to phase 3 as the roadmap suggests. |
+| Realtime voice in v1? | Built in phase 3: OpenAI Realtime and Gemini Live relayed over WebSocket, without translation between them. |
 | Budgets for chargeback or external billing? | Internal chargeback: token and dollar budgets per tenant and app, with cost in metrics and logs. No invoicing. |
 | hyper + tower or Pingora? | hyper + tower, through axum on the server side and reqwest (hyper, rustls, HTTP/2) for upstreams. |
 | Logging policy for prompts? | Prompts and completions are never logged or stored. Logs carry only tenant, app, key id, model, target, class, outcome, token counts and duration. |
@@ -181,7 +200,8 @@ These were picked so the work could start. Each is easy to revisit.
 | Gemini, Azure OpenAI, Bedrock providers; Gemini client API; embeddings/Responses/count_tokens passthrough (phase 3) | Done. Vertex AI (OAuth service accounts) is not built yet. |
 | Redis-backed cluster: shared buckets, budgets and runtime keys (phase 3) | Done. Concurrency caps, circuit breakers and the response cache stay per instance. |
 | MCP gateway: tool aggregation, per-tool auth, rate limits (phase 3) | Done. Resource and prompt aggregation and server-initiated streams (`GET /mcp`) are not built yet. |
-| A2A, realtime voice (phase 3) | Not built |
+| Realtime voice: OpenAI Realtime and Gemini Live over WebSocket, session QoS, live usage and budget enforcement (phase 3) | Done. WebRTC and SIP are not proxied, and the two realtime protocols are not translated into each other. |
+| A2A (phase 3) | Not built |
 
 Known limitations:
 

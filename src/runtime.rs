@@ -26,6 +26,7 @@ pub struct Runtime {
     pub tls: Option<TlsConfig>,
     pub qos: QosConfig,
     pub defaults: Defaults,
+    pub realtime: crate::config::RealtimeConfig,
     pub cache_store: crate::config::CacheStore,
     pub mcp: crate::mcp::McpHub,
 }
@@ -172,6 +173,7 @@ impl Runtime {
             tls: cfg.tls.clone(),
             qos: cfg.qos.clone(),
             defaults: cfg.defaults.clone(),
+            realtime: cfg.realtime.clone(),
             cache_store: cfg.cache.clone(),
             mcp: crate::mcp::McpHub::build(cfg)?,
         })
