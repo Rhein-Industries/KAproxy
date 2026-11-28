@@ -25,6 +25,83 @@ pub struct Config {
     pub admin: AdminConfig,
     /// Serve HTTPS (and optionally require or accept client certificates).
     pub tls: Option<TlsConfig>,
+    /// Response cache storage, shared by every model with `cache` set.
+    #[serde(default)]
+    pub cache: CacheStore,
+    /// OpenTelemetry trace export (read once at startup).
+    pub telemetry: Option<TelemetryConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CacheStore {
+    /// Total bytes of cached response bodies kept in memory (least recently used are evicted).
+    pub max_bytes: u64,
+    /// Responses larger than this are not cached.
+    pub max_entry_bytes: u64,
+}
+
+impl Default for CacheStore {
+    fn default() -> Self {
+        Self {
+            max_bytes: 256 << 20,
+            max_entry_bytes: 4 << 20,
+        }
+    }
+}
+
+/// Exact-match response cache for one model alias.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCache {
+    /// How long an entry is served, e.g. `10m` or `1h`.
+    #[serde(deserialize_with = "de_duration")]
+    pub ttl: std::time::Duration,
+    /// Who may share an entry: `tenant` (default), `app`, or `global`.
+    #[serde(default)]
+    pub scope: CacheScope,
+    /// Also cache streamed responses and replay them as a stream. Default true.
+    #[serde(default = "yes")]
+    pub streams: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheScope {
+    #[default]
+    Tenant,
+    App,
+    Global,
+}
+
+fn de_duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::time::Duration, D::Error> {
+    let s = String::deserialize(d)?;
+    humantime::parse_duration(&s).map_err(serde::de::Error::custom)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// OTLP/HTTP collector base URL, e.g. `http://otel-collector:4318`. Falls back to
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`.
+    pub otlp_endpoint: Option<String>,
+    #[serde(default = "default_service")]
+    pub service_name: String,
+    /// Fraction of new traces to sample (0.0 to 1.0). Requests with a sampled `traceparent`
+    /// are always kept.
+    #[serde(default = "one")]
+    pub sample_ratio: f64,
+}
+
+fn default_service() -> String {
+    "kaproxy".into()
+}
+fn one() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -108,6 +185,16 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// `gen_ai.provider.name` for tracing.
+    pub fn genai_name(self) -> &'static str {
+        match self {
+            ProviderKind::Openai => "openai",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::Gemini => "gcp.gemini",
+            ProviderKind::AzureOpenai => "azure.ai.openai",
+            ProviderKind::Bedrock => "aws.bedrock",
+        }
+    }
     pub fn family(self) -> Family {
         match self {
             ProviderKind::Openai | ProviderKind::AzureOpenai => Family::Openai,
@@ -363,6 +450,8 @@ pub struct ModelConfig {
     /// Interactive class only: if the first target has not sent a byte after this long,
     /// race a second target and keep whichever answers first.
     pub hedge_after_ms: Option<u64>,
+    /// Exact-match response cache for this alias.
+    pub cache: Option<ModelCache>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -438,6 +527,11 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(t) = &self.telemetry
+            && !(0.0..=1.0).contains(&t.sample_ratio)
+        {
+            bail!("telemetry.sample_ratio must be between 0 and 1");
+        }
         for (alias, m) in &self.models {
             if m.targets.is_empty() {
                 bail!("model `{alias}` has no targets");
@@ -455,6 +549,11 @@ impl Config {
             }
             if m.max_inflight == Some(0) {
                 bail!("model `{alias}` has max_inflight 0");
+            }
+            if let Some(c) = &m.cache
+                && c.ttl.is_zero()
+            {
+                bail!("model `{alias}`: cache ttl must be > 0");
             }
             if let Some(d) = &m.degrade_to
                 && (d == alias || !self.models.contains_key(d))

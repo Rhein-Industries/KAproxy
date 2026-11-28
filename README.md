@@ -8,6 +8,8 @@ A QoS-first AI API gateway in Rust. One static binary that sits between your app
 - **Formats and providers**: OpenAI Chat Completions, Anthropic Messages and Gemini `generateContent`, streaming and non-streaming, in any combination. Upstreams can be OpenAI (and any compatible server), Anthropic, Google Gemini, Azure OpenAI and AWS Bedrock (SigV4 signing and the binary event stream are built in). Same-family traffic is passed through; cross-family traffic is translated through a canonical IR (tools, tool results, images, system prompts, stop reasons, usage and cached tokens). Embeddings, the Responses API, legacy completions and Anthropic token counting are passed through to same-family targets.
 
 - **Cost control**: per-target prices, rolling daily and monthly dollar budgets per tenant and app, and a degradation ladder that moves a request to a cheaper or less busy alias instead of rejecting it.
+- **Response cache**: exact-match cache per model alias, scoped to the tenant, the app or globally, for streamed and non-streamed responses. A hit is replayed byte for byte, costs no budget and takes about 0.1 ms.
+- **Observability**: Prometheus metrics, JSON logs, and OpenTelemetry traces over OTLP/HTTP with GenAI semantic-convention attributes. W3C `traceparent` is continued from the client and passed to the upstream.
 - **Adaptive capacity**: AIMD concurrency limits per pool that back off on 429/529s and timeouts, and request hedging for the interactive class.
 
 Design background: [concept doc](https://claude.ai/artifact/Prv5oqc5zgXmMvQnx76LDw).
@@ -52,6 +54,7 @@ curl localhost:8080/v1/messages -H "x-api-key: $KAPROXY_KEY" -H "anthropic-versi
 | `GET /admin/status` | Pools, targets (health, EWMA TTFT, quota), queues, tenant/app headroom |
 | `GET/POST /admin/keys`, `DELETE /admin/keys/{id}` | List, create and revoke keys at runtime (config keys are revoked as `tenant/app/key_id`) |
 | `POST /admin/reload` | Reload the config file (same as SIGHUP) |
+| `DELETE /admin/cache` | Empty the response cache |
 
 Admin routes need one of `admin.keys` as a bearer token. Runtime keys and revocations persist to `admin.key_store` (hashes only) and survive reloads.
 
@@ -62,15 +65,18 @@ Request headers the gateway understands:
 | `x-kaproxy-class` | Lower the request's QoS class (it can never be raised above the app's class) |
 | `x-kaproxy-deadline-ms` | Max time to wait for admission and scheduling (capped by the class's `max_queue_ms`) |
 | `x-kaproxy-affinity` | Explicit key for the `affinity` strategy |
+| `x-kaproxy-cache` | `refresh` skips the cache lookup but stores the new response; `bypass` neither reads nor writes. `Cache-Control: no-cache` and `no-store` mean the same. |
+| `traceparent` | Continue the client's trace (when tracing is on) |
 | `x-kaproxy-user` | End-user id for per-user limits and policies (otherwise the JWT `user_claim`, then the body's `user` / `metadata.user_id`) |
 
-Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy-attempts`, `x-kaproxy-class`, `x-kaproxy-queue-ms`, and `x-kaproxy-degraded` (`from -> to`) when the request was moved to another alias.
+Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy-attempts`, `x-kaproxy-class`, `x-kaproxy-queue-ms`, `x-kaproxy-degraded` (`from -> to`) when the request was moved to another alias, and `x-kaproxy-cache` (`hit`, `miss` or `bypass`) on cached aliases.
 
 ## How a request flows
 
 1. **Authenticate**: `Authorization: Bearer` or `x-api-key`. A JWT is verified against the issuers configured on apps. Anything else is a hashed key lookup (config keys, then runtime keys), with expiry and revocation checks. With no token, a verified client certificate is matched against `mtls` subjects. The result is a principal: tenant, app, key, class and end user.
 2. **Authorize**: the app's `allow_models`, narrowed by the key's `allow_models`, then the app's `policy` (`max_tokens`, `max_request_bytes`, `allow_tools`, `deny_tools`, `stream`, and CEL `rules`). Violations return 403.
 3. **Estimate**: about 4 bytes per input token, plus `max_tokens` (or `defaults.estimate_max_tokens`).
+   **Cache**: if the alias has `cache` and the client did not opt out, the request is looked up by scope, alias, API shape and canonical body. A hit is answered right away, without admission or an upstream call.
 4. **Admit**: tenant and app token buckets, request buckets, dollar budgets and concurrency caps, checked and charged atomically. The dollar estimate uses the most expensive primary target in the pool. If a bucket is short, the request waits for refill when that fits in its deadline. If the dollar budget is short and the pool has `degrade_to`, the request moves to that alias. Otherwise it gets 429 with `retry-after`.
 5. **Schedule**: if the model pool has `max_inflight` and is full, the request first tries `degrade_to` (when `degrade_on` includes `saturated`) if that pool has a free slot; otherwise it queues in its class. Classes are served by stride scheduling on estimated tokens (weights default to 8/4/1/0), apps within a class by deficit round-robin. Weight-0 classes run only when the others are idle. If the deadline passes first, the request gets 503 with `retry-after`.
 6. **Route**: pick a target in the lowest healthy tier with the pool's strategy.
@@ -93,9 +99,11 @@ Response headers: `x-kaproxy-target` (provider/model that served it), `x-kaproxy
 See [`kaproxy.example.yaml`](kaproxy.example.yaml). The main pieces are:
 
 - `providers`: `kind: openai | anthropic | gemini | azure_openai | bedrock`, `base_url`, `api_key` or `api_key_env`, extra `headers`, and `timeouts` (`connect_ms`, `ttft_ms`, `idle_ms`, `request_ms`). Use `kind: openai` for any Chat Completions compatible server (vLLM, SGLang, Ollama's `/v1`, Groq, Mistral and so on). Azure needs `base_url` (the resource endpoint) and takes `api_version`; a target's `model` is the deployment name. Bedrock takes `region` and reads credentials from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` (override the variable names with `aws_*_env`); targets use Bedrock model ids such as `anthropic.claude-sonnet-4-5-v1:0`. Gemini defaults to `generativelanguage.googleapis.com`.
-- `models`: alias → `strategy`, optional `max_inflight` (enables QoS queuing for that pool), `max_attempts`, `degrade_to` + `degrade_on: [budget, saturated]`, `adaptive: { min, max }`, `hedge_after_ms`, and `targets` with `provider`, `model`, `weight`, `tier` and `price` (`input_per_mtok`, `output_per_mtok`, optional `cached_input_per_mtok`, in USD per million tokens).
+- `models`: alias → `strategy`, optional `max_inflight` (enables QoS queuing for that pool), `max_attempts`, `degrade_to` + `degrade_on: [budget, saturated]`, `adaptive: { min, max }`, `hedge_after_ms`, `cache` (`ttl` such as `10m`, `scope: tenant | app | global`, `streams: true`), and `targets` with `provider`, `model`, `weight`, `tier` and `price` (`input_per_mtok`, `output_per_mtok`, optional `cached_input_per_mtok`, in USD per million tokens).
 - `tenants[]` and `tenants[].apps[]`: `limits` (`tokens_per_min`, `requests_per_min`, `max_concurrency`, `usd_per_day`, `usd_per_month`). Apps also have `class`, `allow_models`, `end_user_limits`, `policy`, `auth` (`{type: jwt, issuer, audience, jwks_url | hs256_secret_env, user_claim}` or `{type: mtls, subjects}`) and `keys` (`sha256`, or `key` / `key_env` for development; optional `expires_at` and `allow_models`).
 - `admin`: `keys` and `key_store`.
+- `cache`: `max_bytes` (default 256 MiB, LRU-evicted) and `max_entry_bytes` (default 4 MiB). This is fixed at startup, and entries survive reloads.
+- `telemetry`: `otlp_endpoint` (an OTLP/HTTP collector such as `http://otel-collector:4318`; the standard `OTEL_EXPORTER_OTLP_*` variables also work), `service_name`, and `sample_ratio`. A sampled `traceparent` from the client is always kept. Spans carry `gen_ai.*` attributes plus tenant, app, class, target, queue time, cache result and outcome. Prompts and completions are never recorded.
 - `tls`: `cert`, `key`, and optional `client_ca` to accept client certificates. Clients without a certificate can still use keys or JWTs.
 
 CEL rules see `request` (`model`, `max_tokens`, `stream`, `tools`, `bytes`, `messages`, `user`) and `principal` (`tenant`, `app`, `key`, `class`, `end_user`, `via`). For example: `principal.class == 'batch' || request.max_tokens <= 4096`.
@@ -103,7 +111,7 @@ CEL rules see `request` (`model`, `max_tokens`, `stream`, `tools`, `bytes`, `mes
 
 ## Metrics
 
-`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`.
+`kaproxy_requests_total{tenant,app,model,class,outcome}`, `kaproxy_tokens_total{…,kind=input|output|cached_input}`, `kaproxy_request_duration_seconds`, `kaproxy_ttft_seconds{target}`, `kaproxy_queue_wait_seconds{class}`, `kaproxy_queue_timeouts_total{class}`, `kaproxy_admission_rejected_total{reason}`, `kaproxy_upstream_attempts_total{target,result}`, `kaproxy_cost_microusd_total{tenant,app,model,class}`, `kaproxy_degraded_total{model,reason}`, `kaproxy_hedged_total{model}`, `kaproxy_pool_limit{model}`, `kaproxy_cache_total{model,result=hit|miss|store}`.
 
 ## Defaults chosen for the concept doc's open questions
 
@@ -127,7 +135,8 @@ These were picked so the work could start. Each is easy to revisit.
 | IR + format adapters (phase 1) | Done for OpenAI Chat Completions ↔ Anthropic Messages |
 | Pools, latency-aware LB, safe failover (phase 1) | Done |
 | Token buckets (phase 1) | Done: hierarchical tenant → app, tokens + requests + concurrency |
-| Prometheus (phase 1) | Done. OpenTelemetry traces are not wired up yet (structured JSON logs only). |
+| Prometheus, OpenTelemetry traces (phase 1) | Done |
+| Exact-match response cache | Done. A semantic (embedding-similarity) cache is not built yet. |
 | QoS classes, fair queues, deadlines (phase 2) | Done |
 | Dollar budgets, degradation ladder, adaptive (AIMD) limits, hedging (phase 2) | Done |
 | JWT/OIDC, mTLS (incl. SPIFFE IDs), CEL policies, key expiry and scopes, end-user limits, admin API (phase 2/3) | Done |

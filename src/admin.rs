@@ -21,6 +21,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/keys", get(list_keys).post(create_key))
         .route("/admin/keys/{*id}", delete(revoke_key))
         .route("/admin/reload", post(reload_config))
+        .route("/admin/cache", delete(clear_cache))
 }
 
 fn deny() -> Response {
@@ -100,11 +101,13 @@ async fn status(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response 
         .iter()
         .map(|(k, l)| (k.to_string(), limiter(l)))
         .collect();
+    let (cache_entries, cache_bytes) = s.cache.stats();
     Json(json!({
         "pools": pools,
         "tenants": tenants,
         "apps": apps,
         "end_users_tracked": rt.end_user_limiters.len(),
+        "cache": { "entries": cache_entries, "bytes": cache_bytes },
     }))
     .into_response()
 }
@@ -208,4 +211,10 @@ async fn reload_config(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Re
         Ok(()) => Json(json!({"reloaded": true})).into_response(),
         Err(e) => bad(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
+}
+
+async fn clear_cache(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    require_admin!(s, headers);
+    s.cache.clear();
+    Json(json!({"cleared": true})).into_response()
 }

@@ -21,9 +21,11 @@ use futures::StreamExt;
 use metrics::{counter, histogram};
 use metrics_exporter_prometheus::PrometheusHandle;
 use serde_json::{Value, json};
+use tracing::{Instrument, field::Empty};
 
 use crate::adapters::{self, StreamDecoder, StreamEncoder};
 use crate::auth::{AuthError, JwksCache, KeyStore, PeerIdentity, Principal};
+use crate::cache::{self, Mode as CacheMode, ResponseCache};
 use crate::config::ProviderKind;
 use crate::config::{Class, DegradeOn, Strategy};
 use crate::ir::{Family, Request, StreamEvent, Usage};
@@ -42,6 +44,8 @@ pub struct AppState {
     pub jwks: JwksCache,
     /// Config file, for `POST /admin/reload`.
     pub config_path: Option<std::path::PathBuf>,
+    /// Response cache; survives reloads (its size is fixed at startup).
+    pub cache: Arc<ResponseCache>,
 }
 
 impl AppState {
@@ -51,6 +55,7 @@ impl AppState {
 
     pub fn with(rt: Runtime, keys: KeyStore, config_path: Option<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self {
+            cache: Arc::new(ResponseCache::new(&rt.cache_store)),
             runtime: ArcSwap::from_pointee(rt),
             metrics: crate::metrics::install(),
             keys,
@@ -334,9 +339,40 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match pipeline(s, family, op, peer, headers, body).await {
-        Ok(r) => r,
-        Err(e) => e.into_response(family),
+    let span = tracing::info_span!(
+        "gen_ai.request",
+        otel.name = op.genai_name(),
+        otel.kind = "server",
+        otel.status_code = Empty,
+        gen_ai.operation.name = op.genai_name(),
+        gen_ai.request.model = Empty,
+        gen_ai.response.model = Empty,
+        gen_ai.provider.name = Empty,
+        gen_ai.usage.input_tokens = Empty,
+        gen_ai.usage.output_tokens = Empty,
+        http.response.status_code = Empty,
+        kaproxy.tenant = Empty,
+        kaproxy.app = Empty,
+        kaproxy.class = Empty,
+        kaproxy.target = Empty,
+        kaproxy.cache = Empty,
+        kaproxy.queue_ms = Empty,
+        kaproxy.outcome = Empty,
+    );
+    crate::telemetry::adopt_parent(&span, &headers);
+    let r = pipeline(s, family, op, peer, headers, body)
+        .instrument(span.clone())
+        .await;
+    match r {
+        Ok(r) => {
+            span.record("http.response.status_code", r.status().as_u16());
+            r
+        }
+        Err(e) => {
+            span.record("http.response.status_code", e.status.as_u16());
+            span.record("otel.status_code", "ERROR");
+            e.into_response(family)
+        }
     }
 }
 
@@ -352,6 +388,7 @@ struct Settle {
     target: String,
     outcome: &'static str,
     start: Instant,
+    span: tracing::Span,
     _permit: Option<Permit>,
     _inflight: Option<InflightGuard>,
 }
@@ -396,6 +433,17 @@ impl Drop for Settle {
         .increment(self.usage.cached_input_tokens);
         counter!("kaproxy_cost_microusd_total", &labels[..]).increment((actual.usd * 1e6) as u64);
         let dur = self.start.elapsed();
+        self.span
+            .record("gen_ai.usage.input_tokens", self.usage.input_tokens);
+        self.span
+            .record("gen_ai.usage.output_tokens", self.usage.output_tokens);
+        self.span.record("kaproxy.outcome", self.outcome);
+        if !self.target.is_empty() {
+            self.span.record("kaproxy.target", self.target.as_str());
+        }
+        if self.outcome != "ok" {
+            self.span.record("otel.status_code", "ERROR");
+        }
         histogram!("kaproxy_request_duration_seconds", &labels[..]).record(dur.as_secs_f64());
         tracing::info!(
             tenant = %p.tenant, app = %p.app, key = %p.key_id, model = %self.alias, target = %self.target,
@@ -405,6 +453,46 @@ impl Drop for Settle {
             "request settled"
         );
     }
+}
+
+/// Answer from the response cache. Hits use no budget and are counted as `cache_hit`.
+fn cache_hit(
+    e: &cache::Entry,
+    p: &Principal,
+    alias: &str,
+    class: Class,
+    start: Instant,
+    span: &tracing::Span,
+) -> Response {
+    counter!("kaproxy_cache_total", "model" => alias.to_string(), "result" => "hit").increment(1);
+    counter!(
+        "kaproxy_requests_total",
+        "tenant" => p.tenant.to_string(), "app" => p.app.to_string(), "model" => alias.to_string(),
+        "class" => class.as_str(), "outcome" => "cache_hit"
+    )
+    .increment(1);
+    span.record("kaproxy.cache", "hit");
+    span.record("kaproxy.outcome", "cache_hit");
+    tracing::info!(
+        tenant = %p.tenant, app = %p.app, key = %p.key_id, model = %alias, target = %e.target,
+        class = class.as_str(), outcome = "cache_hit", duration_ms = start.elapsed().as_millis() as u64,
+        "request settled"
+    );
+    let mut b = Response::builder()
+        .status(StatusCode::OK)
+        .header("x-kaproxy-cache", "hit")
+        .header("x-kaproxy-class", class.as_str())
+        .header("x-kaproxy-attempts", "0");
+    if let Ok(v) = HeaderValue::from_str(&e.target) {
+        b = b.header("x-kaproxy-target", v);
+    }
+    b = if e.stream {
+        b.header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+    } else {
+        b.header(header::CONTENT_TYPE, "application/json")
+    };
+    b.body(Body::from(e.body.clone())).unwrap()
 }
 
 fn header_str<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
@@ -472,6 +560,11 @@ async fn pipeline(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let span = tracing::Span::current();
+    span.record("gen_ai.request.model", alias.as_str());
+    span.record("kaproxy.tenant", &*principal.tenant);
+    span.record("kaproxy.app", &*principal.app);
+
     // 3. Authorize.
     if !principal.allows(&alias) {
         return Err(GwError::new(
@@ -515,6 +608,42 @@ async fn pipeline(
         .class
         .lower_to(header_str(&headers, "x-kaproxy-class").and_then(Class::parse));
     let class_cfg = rt.qos.class(class);
+    span.record("kaproxy.class", class.as_str());
+
+    // 4b. Response cache: an exact repeat of a cacheable request is answered from memory,
+    //     without admission or an upstream call.
+    let cache_sink = match &pool.cache {
+        Some(c) if !stream || c.streams => {
+            let mode = CacheMode::from_headers(&headers);
+            let key = (mode != CacheMode::Bypass)
+                .then(|| ResponseCache::key(c, &principal, &alias, op.shape(family), &body_v));
+            if mode == CacheMode::Use
+                && let Some(k) = &key
+            {
+                if let Some(e) = s.cache.get(k) {
+                    return Ok(cache_hit(&e, &principal, &alias, class, start, &span));
+                }
+                counter!("kaproxy_cache_total", "model" => alias.clone(), "result" => "miss")
+                    .increment(1);
+            }
+            key.map(|key| cache::Sink {
+                cache: s.cache.clone(),
+                key,
+                ttl: c.ttl,
+            })
+        }
+        _ => None,
+    };
+    let cache_header = if pool.cache.is_some() {
+        Some(if cache_sink.is_some() {
+            "miss"
+        } else {
+            "bypass"
+        })
+    } else {
+        None
+    };
+    span.record("kaproxy.cache", cache_header.unwrap_or("off"));
     let max_wait = header_str(&headers, "x-kaproxy-deadline-ms")
         .and_then(|v| v.parse::<u64>().ok())
         .map_or(class_cfg.max_queue_ms, |d| d.min(class_cfg.max_queue_ms));
@@ -643,6 +772,10 @@ async fn pipeline(
     let queue_wait = queue_start.elapsed();
     histogram!("kaproxy_queue_wait_seconds", "class" => class.as_str())
         .record(queue_wait.as_secs_f64());
+    span.record("kaproxy.queue_ms", queue_wait.as_millis() as u64);
+    // A degraded answer is not stored under the alias the client asked for.
+    let cache_sink = cache_sink.filter(|_| degraded_from.is_none());
+    let mut cache_sink = cache_sink;
 
     let mut settle = Settle {
         admission,
@@ -655,6 +788,7 @@ async fn pipeline(
         target: String::new(),
         outcome: "error",
         start,
+        span: span.clone(),
         _permit: permit,
         _inflight: None,
     };
@@ -756,9 +890,16 @@ async fn pipeline(
                 counter!("kaproxy_upstream_attempts_total", "target" => target.id.clone(), "result" => "ok").increment(1);
                 settle.target = target.id.clone();
                 settle._inflight = Some(ok.inflight);
+                span.record("gen_ai.provider.name", target.provider.kind.genai_name());
+                span.record("gen_ai.response.model", target.model.as_str());
                 let same = target.provider.family == family;
                 let mut resp = match ok.kind {
                     OkKind::Full { body, usage } => {
+                        if let Some(sink) = cache_sink.take() {
+                            sink.cache
+                                .put(sink.key, body.clone(), false, &target.id, sink.ttl);
+                            counter!("kaproxy_cache_total", "model" => alias.clone(), "result" => "store").increment(1);
+                        }
                         settle.usage = usage;
                         settle.actual_usd = Some(target.cost(&usage));
                         settle.outcome = "ok";
@@ -781,7 +922,15 @@ async fn pipeline(
                             op,
                         );
                         let idle = Duration::from_millis(target.provider.timeouts.idle_ms);
-                        let body = stream_body(st, settle, target.clone(), first, rest, idle);
+                        let body = stream_body(
+                            st,
+                            settle,
+                            target.clone(),
+                            first,
+                            rest,
+                            idle,
+                            cache_sink.take(),
+                        );
                         Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -808,6 +957,9 @@ async fn pipeline(
                     && let Ok(v) = HeaderValue::from_str(&format!("{from} -> {alias}"))
                 {
                     h.insert("x-kaproxy-degraded", v);
+                }
+                if let Some(c) = cache_header {
+                    h.insert("x-kaproxy-cache", HeaderValue::from_static(c));
                 }
                 return Ok(resp);
             }
@@ -1051,10 +1203,59 @@ fn upstream_request(
     for (k, v) in &p.headers {
         rb = rb.header(k, v);
     }
+    if crate::telemetry::enabled() {
+        let mut h = reqwest::header::HeaderMap::new();
+        crate::telemetry::inject(&tracing::Span::current(), &mut h);
+        rb = rb.headers(h);
+    }
     Ok(rb.body(bytes))
 }
 
+/// One upstream attempt inside a client span (connect to first byte, or the full body).
 async fn attempt(
+    target: &Arc<Target>,
+    client_headers: &HeaderMap,
+    up_body: Value,
+    same: bool,
+    stream: bool,
+    client_family: Family,
+    op: Op,
+) -> Result<AttemptOk, AttemptError> {
+    let span = tracing::info_span!(
+        "gen_ai.upstream",
+        otel.name = format!("{} {}", op.genai_name(), target.model),
+        otel.kind = "client",
+        otel.status_code = Empty,
+        gen_ai.operation.name = op.genai_name(),
+        gen_ai.provider.name = target.provider.kind.genai_name(),
+        gen_ai.request.model = target.model.as_str(),
+        kaproxy.target = target.id.as_str(),
+        http.response.status_code = Empty,
+    );
+    let r = attempt_inner(
+        target,
+        client_headers,
+        up_body,
+        same,
+        stream,
+        client_family,
+        op,
+    )
+    .instrument(span.clone())
+    .await;
+    match &r {
+        Ok(_) => {
+            span.record("http.response.status_code", 200);
+        }
+        Err(AttemptError::Retryable(e) | AttemptError::Fatal(e)) => {
+            span.record("http.response.status_code", e.status.as_u16());
+            span.record("otel.status_code", "ERROR");
+        }
+    }
+    r
+}
+
+async fn attempt_inner(
     target: &Arc<Target>,
     client_headers: &HeaderMap,
     up_body: Value,
@@ -1363,11 +1564,27 @@ fn stream_body(
     first: Bytes,
     mut rest: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
     idle: Duration,
+    cache_sink: Option<cache::Sink>,
 ) -> Body {
+    // Bytes sent to the client, kept only while caching this stream is still possible.
+    let mut kept: Option<Vec<u8>> = cache_sink.as_ref().map(|_| Vec::new());
+    let max_keep = cache_sink.as_ref().map_or(0, |s| s.cache.max_entry());
+    macro_rules! keep {
+        ($b:expr) => {
+            if let Some(k) = kept.as_mut() {
+                if k.len() + $b.len() > max_keep {
+                    kept = None;
+                } else {
+                    k.extend_from_slice(&$b);
+                }
+            }
+        };
+    }
     // If the client goes away, the stream is dropped and this outcome is recorded.
     settle.outcome = "client_disconnected";
     let s = async_stream::stream! {
         for b in st.feed(&first) {
+            keep!(b);
             yield Ok::<Bytes, Infallible>(b);
         }
         let mut failed = false;
@@ -1375,6 +1592,7 @@ fn stream_body(
             match tokio::time::timeout(idle, rest.next()).await {
                 Ok(Some(Ok(chunk))) => {
                     for b in st.feed(&chunk) {
+                        keep!(b);
                         yield Ok(b);
                     }
                 }
@@ -1398,8 +1616,15 @@ fn stream_body(
         }
         if !failed {
             for b in st.finish() {
+                keep!(b);
                 yield Ok(b);
             }
+        }
+        if !failed && !st.saw_error
+            && let (Some(sink), Some(k)) = (cache_sink, kept)
+        {
+            sink.cache.put(sink.key, Bytes::from(k), true, &target.id, sink.ttl);
+            counter!("kaproxy_cache_total", "model" => settle.alias.clone(), "result" => "store").increment(1);
         }
         settle.usage = st.usage;
         settle.actual_usd = Some(target.cost(&st.usage));

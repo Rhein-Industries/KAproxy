@@ -31,6 +31,26 @@ pub enum Op {
     Path(&'static str),
 }
 
+impl Op {
+    /// `gen_ai.operation.name` for tracing.
+    pub fn genai_name(self) -> &'static str {
+        match self {
+            Op::Chat | Op::Path("/v1/responses") => "chat",
+            Op::Path("/v1/embeddings") => "embeddings",
+            Op::Path("/v1/completions") => "text_completion",
+            Op::Path(_) => "count_tokens",
+        }
+    }
+
+    /// The client API shape, part of the cache key.
+    pub fn shape(self, f: crate::ir::Family) -> &'static str {
+        match self {
+            Op::Chat => f.as_str(),
+            Op::Path(p) => p,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Provider {
     pub name: String,
@@ -328,6 +348,7 @@ pub struct Pool {
     pub degrade_on: Vec<DegradeOn>,
     pub adaptive: Option<AdaptiveLimit>,
     pub hedge_after: Option<Duration>,
+    pub cache: Option<crate::config::ModelCache>,
 }
 
 /// AIMD controller for a pool's concurrency limit.
@@ -506,6 +527,7 @@ mod tests {
             degrade_on: vec![],
             adaptive: None,
             hedge_after: None,
+            cache: None,
         }
     }
 

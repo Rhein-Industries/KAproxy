@@ -35,14 +35,10 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .json()
-        .init();
-
     let cli = Cli::parse();
+    if !matches!(cli.cmd, None | Some(Cmd::Serve { .. })) {
+        kaproxy::telemetry::init(None);
+    }
     match cli.cmd.unwrap_or(Cmd::Serve {
         config: std::env::var_os("KAPROXY_CONFIG")
             .map(PathBuf::from)
@@ -70,6 +66,8 @@ async fn main() -> Result<()> {
 
 async fn serve(path: PathBuf) -> Result<()> {
     let cfg = Config::load(&path)?;
+    let _telemetry =
+        kaproxy::telemetry::init(kaproxy::telemetry::provider(cfg.telemetry.as_ref())?);
     let listen = cfg.listen.clone();
     let keys = KeyStore::open(cfg.admin.key_store.clone().map(PathBuf::from))?;
     let state = AppState::with(Runtime::build(&cfg)?, keys, Some(path));

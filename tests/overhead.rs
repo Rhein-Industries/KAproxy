@@ -76,3 +76,43 @@ async fn passthrough_overhead() {
         v99.saturating_sub(d99)
     );
 }
+
+/// Total latency of a cache hit (no upstream call), measured end to end from the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn cache_hit_latency() {
+    let up = mock(false, Behavior::Ok).await;
+    let yaml = format!(
+        "providers: {{ p: {{ kind: openai, base_url: \"{}\" }} }}\nmodels: {{ chat: {{ cache: {{ ttl: 1h }}, targets: [{{ provider: p, model: m }}] }} }}\ntenants: [{{ id: t, apps: [{{ id: a, keys: [{{ id: k, key: bench }}] }}] }}]\n",
+        up.url
+    );
+    let gw = gateway(&yaml).await;
+    let body = json!({"model": "chat", "messages": [{"role": "user", "content": "hi"}]});
+    for _ in 0..200 {
+        gw.post("/v1/chat/completions", "bench", body.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    let mut v = Vec::with_capacity(3000);
+    for _ in 0..3000 {
+        let t = Instant::now();
+        gw.post("/v1/chat/completions", "bench", body.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        v.push(t.elapsed());
+    }
+    assert_eq!(up.hits(), 1);
+    println!(
+        "cache hit p50 {:?}  p99 {:?}",
+        pct(&mut v, 0.5),
+        pct(&mut v, 0.99)
+    );
+}

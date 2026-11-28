@@ -26,6 +26,7 @@ pub struct Runtime {
     pub tls: Option<TlsConfig>,
     pub qos: QosConfig,
     pub defaults: Defaults,
+    pub cache_store: crate::config::CacheStore,
 }
 
 fn default_base(k: ProviderKind, region: &str) -> String {
@@ -141,6 +142,7 @@ impl Runtime {
                         .adaptive
                         .map(|a| AdaptiveLimit::new(a.min, a.max, m.max_inflight.unwrap_or(a.max))),
                     hedge_after: m.hedge_after_ms.map(std::time::Duration::from_millis),
+                    cache: m.cache.clone(),
                 },
             );
         }
@@ -169,6 +171,7 @@ impl Runtime {
             tls: cfg.tls.clone(),
             qos: cfg.qos.clone(),
             defaults: cfg.defaults.clone(),
+            cache_store: cfg.cache.clone(),
         })
     }
 
