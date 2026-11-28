@@ -14,7 +14,7 @@ use axum::http::HeaderMap;
 use parking_lot::Mutex;
 use rand::Rng;
 
-use crate::config::{Strategy, Timeouts};
+use crate::config::{DegradeOn, Price, Strategy, Timeouts};
 use crate::ir::Family;
 use crate::qos::Scheduler;
 
@@ -63,6 +63,7 @@ pub struct Target {
     pub model: String,
     pub weight: u32,
     pub tier: u32,
+    pub price: Option<Price>,
     inflight: AtomicU64,
     inflight_tokens: AtomicU64,
     stats: Mutex<Stats>,
@@ -85,10 +86,23 @@ impl Target {
             model,
             weight,
             tier,
+            price: None,
             inflight: AtomicU64::new(0),
             inflight_tokens: AtomicU64::new(0),
             stats: Mutex::new(Stats::default()),
         }
+    }
+
+    pub fn with_price(mut self, price: Option<Price>) -> Self {
+        self.price = price;
+        self
+    }
+
+    /// Dollar cost of a finished request on this target (0 if no price is configured).
+    pub fn cost(&self, u: &crate::ir::Usage) -> f64 {
+        self.price.map_or(0.0, |p| {
+            p.cost(u.input_tokens, u.cached_input_tokens, u.output_tokens)
+        })
     }
 
     pub fn view(&self) -> TargetView {
@@ -237,9 +251,71 @@ pub struct Pool {
     pub max_attempts: u32,
     pub targets: Vec<Arc<Target>>,
     pub scheduler: Option<Arc<Scheduler>>,
+    pub degrade_to: Option<String>,
+    pub degrade_on: Vec<DegradeOn>,
+    pub adaptive: Option<AdaptiveLimit>,
+    pub hedge_after: Option<Duration>,
+}
+
+/// AIMD controller for a pool's concurrency limit.
+#[derive(Debug)]
+pub struct AdaptiveLimit {
+    pub min: u32,
+    pub max: u32,
+    current: Mutex<f64>,
+}
+
+impl AdaptiveLimit {
+    pub fn new(min: u32, max: u32, start: u32) -> Self {
+        Self {
+            min,
+            max,
+            current: Mutex::new(start.clamp(min, max) as f64),
+        }
+    }
+
+    /// Returns the new integer limit. Overload (429/529/timeout) cuts by 30%; success adds 1/limit,
+    /// i.e. about +1 per limit's worth of successful requests.
+    pub fn update(&self, overload: bool) -> u32 {
+        let mut c = self.current.lock();
+        *c = if overload {
+            (*c * 0.7).floor()
+        } else {
+            *c + 1.0 / c.max(1.0)
+        };
+        *c = c.clamp(self.min as f64, self.max as f64);
+        *c as u32
+    }
 }
 
 impl Pool {
+    pub fn degrades_on(&self, d: DegradeOn) -> Option<&str> {
+        let alias = self.degrade_to.as_deref()?;
+        (self.degrade_on.is_empty() || self.degrade_on.contains(&d)).then_some(alias)
+    }
+
+    /// Conservative cost estimate: the most expensive primary-tier target.
+    pub fn estimate_usd(&self, input: u64, output: u64) -> f64 {
+        let tier = self.targets.iter().map(|t| t.tier).min().unwrap_or(0);
+        self.targets
+            .iter()
+            .filter(|t| t.tier == tier)
+            .filter_map(|t| t.price.map(|p| p.cost(input, 0, output)))
+            .fold(0.0, f64::max)
+    }
+
+    /// Feed an attempt outcome to the adaptive limiter, if enabled.
+    pub fn feedback(&self, overload: bool) {
+        if let (Some(a), Some(s)) = (&self.adaptive, &self.scheduler) {
+            let new = a.update(overload);
+            if new != s.limit() {
+                s.set_limit(new);
+                metrics::gauge!("kaproxy_pool_limit", "model" => self.alias.clone())
+                    .set(new as f64);
+            }
+        }
+    }
+
     /// Pick the next target, skipping `tried`. Uses the lowest tier that has a healthy
     /// candidate; if nothing is healthy, falls back to any untried target.
     pub fn pick(&self, tried: &[usize], affinity: Option<u64>) -> Option<usize> {
@@ -361,6 +437,10 @@ mod tests {
                 })
                 .collect(),
             scheduler: None,
+            degrade_to: None,
+            degrade_on: vec![],
+            adaptive: None,
+            hedge_after: None,
         }
     }
 
@@ -458,6 +538,20 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(p.pick(&[], Some(42)), Some(first));
         }
+    }
+
+    #[test]
+    fn aimd_cuts_and_grows() {
+        let a = AdaptiveLimit::new(2, 20, 10);
+        assert_eq!(a.update(true), 7);
+        assert_eq!(a.update(true), 4);
+        assert_eq!(a.update(true), 2);
+        assert_eq!(a.update(true), 2, "never below min");
+        for _ in 0..40 {
+            a.update(false);
+        }
+        let l = a.update(false);
+        assert!((8..=10).contains(&l), "grew to {l}");
     }
 
     #[test]
