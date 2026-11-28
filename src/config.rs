@@ -36,6 +36,12 @@ pub struct Config {
     /// Upstream MCP servers, aggregated behind `POST /mcp`.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// Upstream A2A agents, exposed behind `/a2a/{agent}`.
+    #[serde(default)]
+    pub a2a_agents: BTreeMap<String, A2aAgentConfig>,
+    /// Gateway-wide A2A settings.
+    #[serde(default)]
+    pub a2a_gateway: A2aGatewayConfig,
     /// Realtime (WebSocket) sessions: OpenAI Realtime and Gemini Live.
     #[serde(default)]
     pub realtime: RealtimeConfig,
@@ -316,6 +322,8 @@ pub struct Defaults {
     pub anthropic_max_tokens: u64,
     /// Request body limit in bytes.
     pub max_body_bytes: usize,
+    /// Most JSON-RPC messages accepted in one MCP batch; larger batches get `-32600`.
+    pub mcp_max_batch: usize,
 }
 
 impl Default for Defaults {
@@ -324,6 +332,7 @@ impl Default for Defaults {
             estimate_max_tokens: 1024,
             anthropic_max_tokens: 4096,
             max_body_bytes: 32 * 1024 * 1024,
+            mcp_max_batch: 64,
         }
     }
 }
@@ -422,7 +431,7 @@ impl Default for Timeouts {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     pub tokens_per_min: Option<u64>,
@@ -466,6 +475,8 @@ pub struct AppConfig {
     pub end_user_limits: Option<Limits>,
     /// Access to MCP servers through `/mcp`. Without this the app sees no MCP tools.
     pub mcp: Option<AppMcp>,
+    /// Access to A2A agents through `/a2a`. Without this the app sees no agents.
+    pub a2a: Option<AppA2a>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -479,7 +490,21 @@ pub struct AppMcp {
     /// Tool globs that are always refused; checked before `allow_tools`.
     #[serde(default)]
     pub deny_tools: Vec<String>,
-    /// Tool calls per minute for this app, across all MCP servers.
+    /// Prompt globs, as the app sees them (`server__prompt`). Empty means all prompts.
+    #[serde(default)]
+    pub allow_prompts: Vec<String>,
+    /// Prompt globs that are always refused; checked before `allow_prompts`.
+    #[serde(default)]
+    pub deny_prompts: Vec<String>,
+    /// Resource globs over `server__<original upstream URI>` (e.g. `docs__file:///public/*`),
+    /// also applied to resource templates' `uriTemplate`. Empty means all resources.
+    #[serde(default)]
+    pub allow_resources: Vec<String>,
+    /// Resource globs that are always refused; checked before `allow_resources`.
+    #[serde(default)]
+    pub deny_resources: Vec<String>,
+    /// Tool calls, `prompts/get` and `resources/read` per minute for this app, across all
+    /// MCP servers.
     pub calls_per_min: Option<u64>,
 }
 
@@ -498,6 +523,92 @@ pub struct McpServerConfig {
     /// How long a server's tool list is cached.
     #[serde(default = "default_mcp_list_ttl")]
     pub tools_ttl_ms: u64,
+    /// Keep a separate upstream session per app instead of one shared by every app. Needed
+    /// for servers that keep per-session state.
+    #[serde(default)]
+    pub isolate_sessions: bool,
+}
+
+/// Per-app access to A2A agents.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppA2a {
+    /// Agents (names under `a2a_agents`) this app may use. `["*"]` for all.
+    pub agents: Vec<String>,
+    /// Skill globs matched against `agent__skill`. Empty means all skills.
+    #[serde(default)]
+    pub allow_skills: Vec<String>,
+    /// Skill globs that are always hidden; checked before `allow_skills`.
+    #[serde(default)]
+    pub deny_skills: Vec<String>,
+    /// JSON-RPC calls per minute for this app, across all agents.
+    pub calls_per_min: Option<u64>,
+    /// Allow push notification configs (they make the upstream agent call arbitrary URLs).
+    #[serde(default)]
+    pub allow_push_notifications: bool,
+}
+
+/// An upstream A2A agent (JSON-RPC transport).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A2aAgentConfig {
+    /// The agent's JSON-RPC endpoint.
+    pub url: String,
+    /// Agent card URL. Defaults to `{origin of url}/.well-known/agent-card.json`.
+    pub card_url: Option<String>,
+    /// Bearer token sent upstream, from this environment variable. Apps never see it.
+    pub token_env: Option<String>,
+    /// Extra upstream headers; `${VAR}` is replaced by the environment variable's value.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Timeout for non-streaming calls, and the idle timeout of streams.
+    #[serde(default = "default_a2a_timeout")]
+    pub timeout_ms: u64,
+    /// How long the agent card is cached.
+    #[serde(default = "default_a2a_card_ttl")]
+    pub card_ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct A2aGatewayConfig {
+    /// Base URL written into rewritten agent cards, e.g. `https://gw.example.com`.
+    /// Defaults to the request's `x-forwarded-proto` / `host`.
+    pub public_url: Option<String>,
+    /// Environment variable with the secret that signs task and context ids (at least 32
+    /// bytes). Set the same value on every instance of a cluster. Default: random per process.
+    pub task_secret_env: Option<String>,
+    /// Request body limit for `POST /a2a/{agent}`.
+    pub max_body_bytes: usize,
+}
+
+impl Default for A2aGatewayConfig {
+    fn default() -> Self {
+        Self {
+            public_url: None,
+            task_secret_env: None,
+            max_body_bytes: 4 << 20,
+        }
+    }
+}
+
+/// A name that prefixes `__`-separated items: it must not contain `__` or start or end with
+/// `_`, or `a_` + `__` + `x` would read as `a` + `__` + `_x`.
+fn valid_prefix_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("__")
+        && !name.starts_with('_')
+        && !name.ends_with('_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn default_a2a_timeout() -> u64 {
+    300_000
+}
+fn default_a2a_card_ttl() -> u64 {
+    300_000
 }
 
 fn default_mcp_timeout() -> u64 {
@@ -773,13 +884,28 @@ impl Config {
             bail!("telemetry.sample_ratio must be between 0 and 1");
         }
         for name in self.mcp_servers.keys() {
-            if name.is_empty()
-                || name.contains("__")
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                bail!("mcp server name `{name}` must be [A-Za-z0-9_-] without `__`");
+            if !valid_prefix_name(name) {
+                bail!(
+                    "mcp server name `{name}` must be [A-Za-z0-9_-], without `__` and not starting or ending with `_`"
+                );
+            }
+        }
+        for name in self.a2a_agents.keys() {
+            if !valid_prefix_name(name) {
+                bail!(
+                    "a2a agent name `{name}` must be [A-Za-z0-9_-], without `__` and not starting or ending with `_`"
+                );
+            }
+        }
+        for t in &self.tenants {
+            for a in &t.apps {
+                if let Some(m) = &a.a2a {
+                    for s in &m.agents {
+                        if s != "*" && !self.a2a_agents.contains_key(s) {
+                            bail!("app `{}/{}` references unknown a2a agent `{s}`", t.id, a.id);
+                        }
+                    }
+                }
             }
         }
         for t in &self.tenants {
@@ -923,6 +1049,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("unknown provider"));
+    }
+
+    #[test]
+    fn server_and_agent_names_cannot_blur_the_separator() {
+        for bad in ["a_", "_a", "a__b", "", "a.b"] {
+            for section in ["mcp_servers", "a2a_agents"] {
+                let y = format!(
+                    "providers: {{}}\nmodels: {{}}\n{section}: {{ \"{bad}\": {{ url: \"http://x/\" }} }}\n"
+                );
+                assert!(Config::parse(&y).is_err(), "{section} `{bad}` accepted");
+            }
+        }
+        for ok in ["a", "a_b", "a-b", "gh2"] {
+            let y = format!(
+                "providers: {{}}\nmodels: {{}}\nmcp_servers: {{ \"{ok}\": {{ url: \"http://x/\" }} }}\n"
+            );
+            Config::parse(&y).unwrap();
+        }
     }
 
     #[test]

@@ -118,6 +118,8 @@ pub struct Limiter {
     pub last_used: std::sync::atomic::AtomicU64,
     /// Whether cluster sync has loaded this limiter's shared state at least once.
     pub synced: std::sync::atomic::AtomicBool,
+    /// The limits this was built from, so a reload can keep a limiter whose limits are unchanged.
+    pub spec: Limits,
 }
 
 static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
@@ -138,6 +140,16 @@ impl Limiter {
             inflight: AtomicU32::new(0),
             last_used: Default::default(),
             synced: Default::default(),
+            spec: l.clone(),
+        }
+    }
+
+    /// `prev` if it was built from the same limits (keeping its levels, pending cluster
+    /// charges and in-flight count across a reload), else `new`.
+    pub fn reuse(prev: Option<&Arc<Limiter>>, new: Arc<Limiter>) -> Arc<Limiter> {
+        match prev {
+            Some(p) if p.spec == new.spec => p.clone(),
+            _ => new,
         }
     }
 

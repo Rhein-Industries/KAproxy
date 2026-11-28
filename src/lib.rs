@@ -1,5 +1,6 @@
 //! KAproxy: a QoS-first AI API gateway.
 
+pub mod a2a;
 pub mod adapters;
 pub mod admin;
 pub mod auth;

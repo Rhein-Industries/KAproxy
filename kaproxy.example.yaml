@@ -98,11 +98,24 @@ tenants:
         keys:
           # generate with: kaproxy gen-key
           - { id: support-bot-1, sha256: 3f1f2d0c0b7d1f1b8b6f4d6e0a9c2e8b1d3a5c7e9f0b2d4f6a8c0e2a4c6e8f0a }
+        a2a:                    # A2A agents this app may call through /a2a/{agent}
+          agents: [researcher]  # or ["*"]
+          deny_skills: ["*__admin_*"]
+          calls_per_min: 120
+          allow_push_notifications: false
         policy:
           max_tokens: 4096
           deny_tools: [shell]
           rules:
             - { expr: "request.messages <= 200", message: "conversation too long" }
+        mcp:                          # POST /mcp access; globs are server__name (tools, prompts)
+          servers: [docs]             # or ["*"]
+          deny_tools: ["*__delete_*"]
+          # allow_prompts: ["docs__*"]
+          deny_prompts: ["*__admin_*"]
+          # resources match server__<original uri>; read with kaproxy://docs/<original uri>
+          deny_resources: ["docs__file:///internal/*"]
+          calls_per_min: 120          # tools/call + prompts/get + resources/read
       - id: web-frontend
         class: interactive
         auth:
@@ -146,6 +159,20 @@ telemetry:                      # OTLP/HTTP traces; omit to disable (OTEL_EXPORT
 #   prefix: kaproxy
 #   sync_interval_ms: 100
 
-mcp_servers:                    # aggregated behind POST /mcp as server__tool
+mcp_servers:                    # aggregated behind POST /mcp: tools/prompts as server__name, resources as kaproxy://server/uri
   docs: { url: "http://docs-mcp:8000/mcp" }
   # github: { url: "https://mcp.example.com/mcp", token_env: GITHUB_MCP_TOKEN }
+
+a2a_agents:                     # A2A (JSON-RPC) agents behind /a2a/{agent}
+  researcher:
+    url: "http://researcher:9000/a2a"
+    # card_url defaults to {origin}/.well-known/agent-card.json
+    # token_env: RESEARCHER_TOKEN
+    # headers: { x-api-key: "${RESEARCHER_API_KEY}" }
+    timeout_ms: 300000
+    card_ttl_ms: 300000
+
+# a2a_gateway:
+#   public_url: https://gateway.example.com   # base URL written into agent cards
+#   task_secret_env: KAPROXY_A2A_SECRET        # same value on every instance (>= 32 bytes)
+#   max_body_bytes: 4194304
