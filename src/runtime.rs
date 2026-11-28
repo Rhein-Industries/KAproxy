@@ -38,7 +38,63 @@ fn default_base(k: ProviderKind, region: &str) -> String {
         ProviderKind::Gemini => "https://generativelanguage.googleapis.com".into(),
         ProviderKind::AzureOpenai => String::new(),
         ProviderKind::Bedrock => format!("https://bedrock-runtime.{region}.amazonaws.com"),
+        ProviderKind::Vertex | ProviderKind::VertexAnthropic => vertex_host(region),
     }
+}
+
+fn vertex_host(location: &str) -> String {
+    if location == "global" {
+        "https://aiplatform.googleapis.com".into()
+    } else {
+        format!("https://{location}-aiplatform.googleapis.com")
+    }
+}
+
+fn first_env(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
+}
+
+/// Vertex AI: OAuth token source (unless express mode) and the `.../models` URL prefix.
+fn vertex_setup(
+    name: &str,
+    p: &crate::config::ProviderConfig,
+    api_key: Option<&str>,
+) -> Result<(Option<Arc<crate::gcp::GcpAuth>>, String)> {
+    let anthropic = p.kind == ProviderKind::VertexAnthropic;
+    let location = p
+        .location
+        .clone()
+        .or_else(|| first_env(&["GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_REGION"]))
+        .unwrap_or_else(|| "global".into());
+    let host = p.base_url.clone().unwrap_or_else(|| vertex_host(&location));
+    let host = host.trim_end_matches('/');
+    let publisher = if anthropic { "anthropic" } else { "google" };
+    if api_key.is_some() {
+        if anthropic {
+            anyhow::bail!("provider `{name}`: vertex_anthropic needs GCP credentials, not api_key");
+        }
+        // Express mode: API key, no project in the path.
+        return Ok((None, format!("{host}/v1/publishers/{publisher}/models")));
+    }
+    let creds = crate::gcp::Credentials::resolve(p.credentials_file.as_deref())
+        .with_context(|| format!("provider `{name}`"))?;
+    let project = p
+        .project
+        .clone()
+        .or_else(|| creds.project_id.clone())
+        .or_else(|| {
+            first_env(&[
+                "GOOGLE_CLOUD_PROJECT",
+                "GCLOUD_PROJECT",
+                "CLOUDSDK_CORE_PROJECT",
+            ])
+        })
+        .with_context(|| format!("provider `{name}`: set `project` for Vertex AI"))?;
+    let prefix =
+        format!("{host}/v1/projects/{project}/locations/{location}/publishers/{publisher}/models");
+    Ok((Some(crate::gcp::GcpAuth::shared(creds)), prefix))
 }
 
 fn env_or(name: &Option<String>, default: &str) -> Option<String> {
@@ -79,10 +135,17 @@ impl Runtime {
             } else {
                 None
             };
-            let base_url = p
-                .base_url
-                .clone()
-                .unwrap_or_else(|| default_base(p.kind, &region));
+            let mut gcp = None;
+            let base_url = if matches!(p.kind, ProviderKind::Vertex | ProviderKind::VertexAnthropic)
+            {
+                let (auth, prefix) = vertex_setup(name, p, api_key.as_deref())?;
+                gcp = auth;
+                prefix
+            } else {
+                p.base_url
+                    .clone()
+                    .unwrap_or_else(|| default_base(p.kind, &region))
+            };
             if base_url.is_empty() {
                 anyhow::bail!("provider `{name}` needs base_url");
             }
@@ -94,6 +157,7 @@ impl Runtime {
                     family: p.kind.family(),
                     api_version: p.api_version.clone().unwrap_or_else(|| "2024-10-21".into()),
                     aws,
+                    gcp,
                     base_url,
                     api_key,
                     headers: p

@@ -27,6 +27,15 @@ providers:
   bedrock:
     kind: bedrock
     region: us-east-1           # credentials from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
+  vertex:
+    kind: vertex                # Gemini on Vertex AI; vertex_anthropic for Claude models
+    project: my-gcp-project     # default: key file project_id, then GOOGLE_CLOUD_PROJECT
+    location: europe-west4      # default: GOOGLE_CLOUD_LOCATION, then global
+    # credentials_file: /etc/kaproxy/sa.json   # default: Application Default Credentials
+  vertex-claude:
+    kind: vertex_anthropic      # targets use Vertex ids, e.g. claude-sonnet-4-5@20250929
+    project: my-gcp-project
+    location: global
 
 models:
   chat-default:
