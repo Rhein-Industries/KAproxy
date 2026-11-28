@@ -14,6 +14,8 @@ pub enum Family {
     Openai,
     /// Anthropic Messages (`POST /v1/messages`).
     Anthropic,
+    /// Google Gemini `generateContent` / `streamGenerateContent`.
+    Gemini,
 }
 
 impl Family {
@@ -21,6 +23,7 @@ impl Family {
         match self {
             Family::Openai => "openai",
             Family::Anthropic => "anthropic",
+            Family::Gemini => "gemini",
         }
     }
 }

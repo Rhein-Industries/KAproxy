@@ -131,22 +131,25 @@ impl CompiledPolicy {
     /// `Err(message)` when the request violates the policy.
     pub fn check(&self, p: &Principal, r: &RequestFacts) -> Result<(), String> {
         if let (Some(max), Some(asked)) = (self.max_tokens, r.max_tokens)
-            && asked > max {
-                return Err(format!(
-                    "max_tokens {asked} exceeds this app's limit of {max}"
-                ));
-            }
+            && asked > max
+        {
+            return Err(format!(
+                "max_tokens {asked} exceeds this app's limit of {max}"
+            ));
+        }
         if let Some(max) = self.max_request_bytes
-            && r.bytes > max {
-                return Err(format!(
-                    "request of {} bytes exceeds this app's limit of {max}",
-                    r.bytes
-                ));
-            }
+            && r.bytes > max
+        {
+            return Err(format!(
+                "request of {} bytes exceeds this app's limit of {max}",
+                r.bytes
+            ));
+        }
         if let Some(s) = self.stream
-            && r.stream != s {
-                return Err(format!("this app must use stream={s}"));
-            }
+            && r.stream != s
+        {
+            return Err(format!("this app must use stream={s}"));
+        }
         for t in &r.tools {
             if self.deny_tools.contains(t) {
                 return Err(format!("tool `{t}` is not allowed for this app"));

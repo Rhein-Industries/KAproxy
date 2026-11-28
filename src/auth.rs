@@ -357,6 +357,7 @@ fn from_unix(secs: u64) -> SystemTime {
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("x-api-key")
+        .or_else(|| headers.get("x-goog-api-key"))
         .and_then(|v| v.to_str().ok())
         .or_else(|| {
             headers
@@ -474,16 +475,17 @@ impl KeyStore {
     pub fn open(path: Option<PathBuf>) -> Result<Self> {
         let s = KeyStore::default();
         if let Some(p) = &path
-            && p.exists() {
-                let f: StoreFile = serde_json::from_slice(&std::fs::read(p)?)
-                    .with_context(|| format!("reading key store {}", p.display()))?;
-                for k in f.keys {
-                    s.keys.insert(k.sha256.clone(), k);
-                }
-                for r in f.revoked {
-                    s.revoked.insert(r, ());
-                }
+            && p.exists()
+        {
+            let f: StoreFile = serde_json::from_slice(&std::fs::read(p)?)
+                .with_context(|| format!("reading key store {}", p.display()))?;
+            for k in f.keys {
+                s.keys.insert(k.sha256.clone(), k);
             }
+            for r in f.revoked {
+                s.revoked.insert(r, ());
+            }
+        }
         *s.path.lock() = path;
         Ok(s)
     }

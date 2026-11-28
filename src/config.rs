@@ -75,15 +75,46 @@ impl Default for Defaults {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
-    /// Wire format the upstream speaks. `openai` covers any Chat Completions compatible server.
-    pub kind: Family,
+    /// `openai` covers any Chat Completions compatible server (vLLM, SGLang, Ollama, Groq...).
+    pub kind: ProviderKind,
     pub base_url: Option<String>,
+    /// Azure OpenAI `api-version` (default 2024-10-21).
+    pub api_version: Option<String>,
+    /// Bedrock region (default from AWS_REGION).
+    pub region: Option<String>,
+    /// Environment variables holding AWS credentials (defaults: AWS_ACCESS_KEY_ID,
+    /// AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN).
+    pub aws_access_key_id_env: Option<String>,
+    pub aws_secret_access_key_env: Option<String>,
+    pub aws_session_token_env: Option<String>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub timeouts: Timeouts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Openai,
+    Anthropic,
+    Gemini,
+    /// Azure OpenAI deployments: target `model` is the deployment name.
+    AzureOpenai,
+    /// Anthropic models on AWS Bedrock (InvokeModel), signed with SigV4.
+    Bedrock,
+}
+
+impl ProviderKind {
+    pub fn family(self) -> Family {
+        match self {
+            ProviderKind::Openai | ProviderKind::AzureOpenai => Family::Openai,
+            ProviderKind::Anthropic | ProviderKind::Bedrock => Family::Anthropic,
+            ProviderKind::Gemini => Family::Gemini,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -461,13 +492,14 @@ impl Config {
                         issuer,
                         ..
                     } = m
-                        && jwks_url.is_some() == hs256_secret_env.is_some() {
-                            bail!(
-                                "app `{}/{}`: jwt auth for `{issuer}` needs exactly one of jwks_url, hs256_secret_env",
-                                t.id,
-                                a.id
-                            );
-                        }
+                        && jwks_url.is_some() == hs256_secret_env.is_some()
+                    {
+                        bail!(
+                            "app `{}/{}`: jwt auth for `{issuer}` needs exactly one of jwks_url, hs256_secret_env",
+                            t.id,
+                            a.id
+                        );
+                    }
                 }
                 for k in &a.keys {
                     if let Some(e) = &k.expires_at {
