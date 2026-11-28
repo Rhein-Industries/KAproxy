@@ -112,3 +112,7 @@ telemetry:                      # OTLP/HTTP traces; omit to disable (OTEL_EXPORT
 #   redis_url_env: KAPROXY_REDIS_URL
 #   prefix: kaproxy
 #   sync_interval_ms: 100
+
+mcp_servers:                    # aggregated behind POST /mcp as server__tool
+  docs: { url: "http://docs-mcp:8000/mcp" }
+  # github: { url: "https://mcp.example.com/mcp", token_env: GITHUB_MCP_TOKEN }
