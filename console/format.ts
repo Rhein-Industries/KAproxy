@@ -39,7 +39,9 @@ export function pct(share: number | null | undefined, digits = 1): string {
 
 export function ms(n: number | null | undefined): string {
   if (n == null || !Number.isFinite(n) || n <= 0) return "—";
-  return n >= 1000 ? `${(n / 1000).toFixed(2)} s` : `${Math.round(n)} ms`;
+  if (n < 1000) return `${Math.round(n)} ms`;
+  const sec = n / 1000;
+  return `${Number.isInteger(sec) ? sec : sec.toFixed(sec < 10 ? 2 : 1)} s`;
 }
 
 export function duration(seconds: number): string {

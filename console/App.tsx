@@ -111,7 +111,9 @@ function ConnectionFooter() {
       <Dot tone={stale() ? "bad" : "ok"} label={stale() ? "Not updating" : "Connected"} />
       <View class="flex-1">
         <Text class="text-xs font-medium text-sidebar-foreground truncate">{activeProfile()?.name ?? ""}</Text>
-        <Text class="text-[11px] text-muted-foreground font-mono truncate">{activeProfile()?.url || "this server"}</Text>
+        <If when={activeProfile()?.url}>
+          <Text class="text-[11px] text-muted-foreground font-mono truncate">{activeProfile()?.url ?? ""}</Text>
+        </If>
       </View>
       <IconButton icon="log-out" label="Disconnect" size="sm" onPress={disconnect} />
     </View>

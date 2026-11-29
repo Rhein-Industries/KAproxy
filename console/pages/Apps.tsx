@@ -124,12 +124,12 @@ export function Apps() {
               </If>
             </Panel>
 
-            <If when={!wide() && chosen()}>
+            <If when={wide() ? null : chosen()}>
               {(c) => <AppDetail appKey={c().key} app={c().app} onClose={() => selected.set(null)} />}
             </If>
           </View>
         </Scroll>
-        <If when={wide() && chosen()}>
+        <If when={wide() ? chosen() : null}>
           {(c) => (
             <View class="w-96 border-l border-border bg-card">
               <Scroll class="flex-1">

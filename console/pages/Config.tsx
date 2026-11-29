@@ -11,8 +11,8 @@ const PROVIDER_COLUMNS: Column[] = [
   { title: "Kind", width: "md" },
   { title: "Endpoint", width: "grow" },
   { title: "Credentials", width: "lg" },
-  { title: "TTFT timeout", width: "sm", numeric: true },
-  { title: "Request timeout", width: "sm", numeric: true },
+  { title: "TTFT limit", width: "sm", numeric: true },
+  { title: "Total limit", width: "sm", numeric: true },
 ];
 
 const CLASS_COLUMNS: Column[] = [
@@ -100,8 +100,8 @@ export function Config() {
                       <Cell width="md">
                         <Badge label={p()[1].kind} />
                       </Cell>
-                      <Cell width="grow" mono muted text={p()[1].base_url ?? [p()[1].region, p()[1].project, p()[1].location].filter(Boolean).join(" · ") || "default"} />
-                      <Cell width="lg" muted text={p()[1].api_key_env ? `$${p()[1].api_key_env}` : p()[1].api_key ? "key in config" : "ambient (cloud credentials)"} />
+                      <Cell width="grow" mono muted text={p()[1].base_url ?? ([p()[1].region, p()[1].project, p()[1].location].filter(Boolean).join(" · ") || "default")} />
+                      <Cell width="lg" muted text={p()[1].api_key_env ? `$${p()[1].api_key_env}` : p()[1].api_key ? "key in config" : ["bedrock", "vertex", "vertex_anthropic"].includes(p()[1].kind) ? "ambient (cloud credentials)" : "none"} />
                       <Cell width="sm" numeric text={ms(p()[1].timeouts.ttft_ms)} />
                       <Cell width="sm" numeric text={ms(p()[1].timeouts.request_ms)} />
                     </Row>

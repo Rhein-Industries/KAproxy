@@ -69,5 +69,28 @@ test("a new key is shown once, then the dialog closes", async () => {
 test("disconnecting goes back to the saved gateways", async () => {
   const app = await connected();
   await app.press("label:Disconnect");
-  await app.waitFor("Saved gateways");
+  await app.waitFor("Connect to a gateway's admin API");
+  expect(app.shows("SAVED GATEWAYS")).toBe(true);
+});
+
+test("every page opens without errors", async () => {
+  const app = await connected();
+  for (const [page, shows] of [
+    ["Tenants & apps", "acme/support-bot"],
+    ["MCP & A2A", "text:https://mcp.github.test/mcp"],
+    ["Cache", "12"],
+    ["Config", "0.0.0.0:8080"],
+  ] as const) {
+    await app.press(`role:button[${page}]`);
+    await app.waitFor(shows);
+  }
+});
+
+test("a narrow window swaps the sidebar for a page picker", async () => {
+  const app = await open("./App.tsx", { platform: "web", width: 420, height: 800, network: routes() });
+  await app.type("text:Leave empty for this server", GW);
+  await app.type("text:One of admin.keys", "admin-key");
+  await app.press("role:button[Connect]");
+  await app.waitFor("Busiest apps");
+  expect(app.shows("label:Page")).toBe(true);
 });

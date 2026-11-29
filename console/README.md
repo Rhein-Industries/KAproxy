@@ -21,7 +21,7 @@ Shortcuts: `Cmd/Ctrl+1` … `7` switch pages.
 
 ## Run it
 
-Install the `nsh` command ([installation](https://nsh.dev/docs/installation.md)), then from this directory:
+Install the `nsh` command ([installation](https://nsh.dev/docs/installation.md)), 0.7 or later, then from this directory:
 
 ```sh
 nsh check                        # type check
@@ -33,7 +33,7 @@ nsh run --target web             # in the browser, with hot reload
 ## Ship it
 
 ```sh
-nsh package --target web         # a static site in ./site
+nsh package --target web --out site   # a static site in "site/KAproxy Console"
 nsh package --target macos       # .app (on a Mac)
 nsh package --target linux       # .tar.gz (on Linux, GTK 4.14+)
 nsh package --target windows     # .zip (on Windows)
@@ -44,7 +44,7 @@ To serve the web build from the gateway, point `admin.ui_dir` at the site and op
 ```yaml
 admin:
   keys: [{ id: root, sha256: "..." }]
-  ui_dir: ./console/site
+  ui_dir: "./console/site/KAproxy Console"
 ```
 
 Served that way, leave the address empty on the connect screen: the console calls its own origin. A console hosted

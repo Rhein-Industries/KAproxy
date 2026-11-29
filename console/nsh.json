@@ -14,6 +14,8 @@
   "web": { "base": "/ui/" },
   "capabilities": {
     "network": { "hosts": ["*"] },
-    "clipboard": true
+    "clipboard": true,
+    "windows": true,
+    "application": true
   }
 }

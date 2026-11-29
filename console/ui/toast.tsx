@@ -27,7 +27,8 @@ export function toast(title: string, tone: Message["tone"] = "ok") {
 
 export function Toaster() {
   return (
-    <Overlay class="inset-x-0 bottom-0 items-end p-4">
+    <If when={shown().length > 0}>
+    <Overlay class="bottom-0 right-0 p-4">
       <ToastStack
         placement="bottomRight"
         class="w-80"
@@ -65,5 +66,6 @@ export function Toaster() {
         </Each>
       </ToastStack>
     </Overlay>
+    </If>
   );
 }

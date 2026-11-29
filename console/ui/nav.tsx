@@ -8,6 +8,7 @@ export function NavItem(props: { icon: IconName; label: string; selected: boolea
     <Button
       onPress={props.onPress}
       selected={props.selected}
+      accessibilityLabel={props.label}
       class="group h-8 flex-row items-center gap-2 rounded-(--radius) px-2 transition-colors duration-150 hover:bg-sidebar-accent selected:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"
     >
       <Icon name={props.icon} size="md" tone={props.selected ? "default" : "muted"} />
