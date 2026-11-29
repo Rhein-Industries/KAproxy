@@ -144,7 +144,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(models))
         .route("/healthz", get(|| async { "ok" }))
         .route("/metrics", get(metrics_handler))
-        .merge(crate::admin::routes())
+        .merge(crate::admin::routes(state.clone()))
         .layer(DefaultBodyLimit::max(limit))
         .with_state(state)
 }

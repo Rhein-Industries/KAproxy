@@ -297,6 +297,12 @@ pub struct AdminConfig {
     pub keys: Vec<KeyConfig>,
     /// JSON file where keys created and revoked through the admin API are persisted (hashes only).
     pub key_store: Option<String>,
+    /// Origins allowed to call `/admin/*` from a browser (CORS), e.g. a separately hosted
+    /// admin console. `"*"` allows any origin. The console served from `ui_dir` needs none.
+    #[serde(default)]
+    pub cors_origins: Vec<String>,
+    /// Directory with the built web admin console (`nsh package --target web`), served at `/ui/`.
+    pub ui_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
