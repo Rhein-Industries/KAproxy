@@ -30,6 +30,8 @@ pub struct Runtime {
     pub cache_store: crate::config::CacheStore,
     pub mcp: crate::mcp::McpHub,
     pub a2a: crate::a2a::A2aHub,
+    /// The config this runtime was built from, for the admin API's config view.
+    pub config: Arc<Config>,
 }
 
 fn default_base(k: ProviderKind, region: &str) -> String {
@@ -287,6 +289,7 @@ impl Runtime {
             cache_store: cfg.cache.clone(),
             mcp,
             a2a,
+            config: Arc::new(cfg.clone()),
         })
     }
 

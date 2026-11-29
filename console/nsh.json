@@ -1,0 +1,21 @@
+{
+  "name": "KAproxy Console",
+  "id": "dev.kaproxy.console",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": ">=0.4",
+  "theme": "theme.json",
+  "appearance": "system",
+  "window": {
+    "title": "KAproxy Console",
+    "defaultSize": { "width": 1280, "height": 800 },
+    "minSize": { "width": 860, "height": 560 }
+  },
+  "web": { "base": "/ui/" },
+  "capabilities": {
+    "network": { "hosts": ["*"] },
+    "clipboard": true,
+    "windows": true,
+    "application": true
+  }
+}
